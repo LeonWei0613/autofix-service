@@ -1,0 +1,13 @@
+target/
+*.class
+*.log
+.idea/
+*.iml
+.DS_Store
+
+# 本地私密配置(密钥), 禁止入库
+src/main/resources/application-local.yml
+
+# 本地验证期工作目录
+workdir/
+logs/

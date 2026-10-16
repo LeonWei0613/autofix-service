@@ -1,0 +1,77 @@
+server:
+  port: 18090
+
+spring:
+  application:
+    name: autofix-service
+  # 本地私密配置(百炼key/钉钉webhook/SLS AK)放 application-local.yml(已gitignore)或环境变量
+  profiles:
+    active: local
+
+autofix:
+  # ============ SLS 信号源 ============
+  sls:
+    endpoint: https://cn-beijing.log.aliyuncs.com
+    access-key-id: ${AUTOFIX_SLS_AK_ID:}
+    access-key-secret: ${AUTOFIX_SLS_AK_SECRET:}
+    project: prod-xiaolu-logback
+    # 逗号分隔多个 logstore; 新服务接入=此处加一行 + repos 加映射
+    logstores: cloudonlineapi
+    # 短语精确匹配级别字段(级别无结构化字段, 带空格避免误匹配 error 字样)
+    query: "\" ERROR \" logId"
+    lookback-minutes: 480
+
+  # ============ 环境过滤与脱敏 ============
+  env:
+    # 只处理命中网段的错误(当前: 预发网段); 切生产=改成生产网段; 留空=不过滤
+    ip-filters: "172.16.1.*"
+
+  mask:
+    enabled: true
+
+  # ============ 本地仓库映射(代码上下文源, 只读) ============
+  repos:
+    cloudonlineapi: /Users/weizy/IdeaProjects/cloudonlineapi
+    cloudframeworkapi: /Users/weizy/IdeaProjects/cloudframeworkapi
+    cloudmanageapi: /Users/weizy/IdeaProjects/cloudmanageapi
+
+  # ============ LLM 诊断(百炼 OpenAI 兼容) ============
+  llm:
+    base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api-key: ${AUTOFIX_LLM_KEY:}
+    model: qwen-max
+    timeout-seconds: 120
+    max-input-chars: 18000
+
+  # ============ 钉钉推送 ============
+  dingtalk:
+    # 群机器人 webhook + 加签密钥(SEC开头), 建好后填到 application-local.yml
+    webhook: ${AUTOFIX_DINGTALK_WEBHOOK:}
+    secret: ${AUTOFIX_DINGTALK_SECRET:}
+
+  # ============ 工作目录(台账/报告/游标) ============
+  workdir: /Users/weizy/.autofix
+
+  # ============ 降噪 ============
+  dedup:
+    # 同一指纹重复出现: 只更新计数不重推, 超过该间隔小时数才允许再次推送
+    re-push-hours: 24
+
+  # ============ dgate 数据网关(表元数据实查, 可选) ============
+  dgate:
+    enabled: false
+    executable: dgate
+    timeout-seconds: 30
+    # 表元数据所在库(默认推导, cloud 系 his_* 表多在 tcm_ms)
+    default-database: tcm_ms
+    database-uuids: {}
+    data-source-uuids: {}
+
+  # ============ 调度 ============
+  schedule:
+    pull-interval-minutes: 30
+    fixed-delay-ms: 1800000
+
+logging:
+  level:
+    com.weizy.autofix: INFO
