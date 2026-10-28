@@ -7,7 +7,7 @@
 | 需求来源 | 内部技术演进（2026-10-27 构想评审，架构方向已拍板：LLM 能力集中在 autofix-service，工程侧不需要 LLM 能力与独立 apikey） |
 | 需求背景 | V1.x 模式止步于「日志报警 → 根因分析 → 修复建议」，一线开发仍需二次分析与手工改码。基于已沉淀的问题模式与解决方案，构建从「发现问题」到「自动修复」的端到端闭环：LLM 产出补丁 diff → 门禁审查 → 自动建 fix/merge 分支提 MR → 分级决定人工合入或免审合入 |
 | 涉及服务 | autofix-service（独立工程，Spring Boot 3.2.5 + JDK 21）；被治理工程仅作只读上下文 + Git 分支操作对象（cloudonlineapi / order_service / passport_service / data-service，随 `application.yml` 的 `repos` 配置扩展） |
-| 涉及数据库表 | ledger.db（SQLite，`~/.autofix/ledger.db`）：新增 `pattern`、`pattern_case` 两张表；`fix_record` 表加 8 列（详见 3.3） |
+| 涉及数据库表 | ledger.db（SQLite，`~/.autofix/ledger.db`）：新增 `pattern_case` 一张表（V2.2 建）；模式定义用工程内 `patterns/*.md` 文件（随版本库）；`fix_record` 表加 7 列（详见 3.3） |
 | 外部依赖 | SLS（prod-xiaolu-logback project）、dgate 元数据 API、百炼 LLM API、钉钉群机器人 webhook、Git（本地仓库 + Codeup/GitLab 远端）、rd-security-expert（可选，缺位时降级关键词扫描） |
 | 负责人 | 魏中元 |
 | 开发时间 | V1.6 收口：2026-10-29 ~ 10-30；V2.1：2026-11-02 ~ 11-05；V2.2：2026-11-06 ~ 11-19；V2.3：2026-12 起（前置观察 4 周）；V2.4：按需 |
@@ -47,7 +47,7 @@ SLS ERROR 拉取（多 logstore）
 | 迭代 | 主题 | 核心交付物 | 验收标准 | 工期 |
 |------|------|-----------|---------|------|
 | V1.6（收口） | 存量收口 + 债务清理 | 提交 +1581 行存量（豁免/状态机/dryRun/多仓库映射）；重置已暴露凭证（钉钉 webhook+secret、百炼 key）；ledger.db 结构快照备份 | git log 干净（Conventional Commits）；日报与豁免 dryRun 零误伤复跑通过；`~/.autofix` 无明文新凭证 | 0.5d |
-| V2.1 | 模式库 + 四要素报告 | `pattern`/`pattern_case` 两表；`PatternStore`/`PatternMatcher`；`DiagnosisPromptBuilder` 升级四要素 JSON 输出；`ReportWriter` 双写工程内 `AF-{afNo}_修复报告.md`；种子模式归集（86 报告 + 49 工单人工提炼 ≥15 条） | 新工单报告含四要素全字段；工程内报告可检索可 grep；模式命中率入日报统计 | 3d |
+| V2.1 | 模式库 + 四要素报告 | `patterns/` 模式库目录（markdown reference，随版本库）；`PatternLibrary` 文件加载与内存索引；`PatternMatcher`；`DiagnosisPromptBuilder` 升级四要素 JSON 输出；`ReportWriter` 双写工程内 `AF-{afNo}_修复报告.md`；种子模式归集（86 报告 + 49 工单人工提炼 ≥15 条） | 新工单报告含四要素全字段；工程内报告可检索可 grep；模式命中率入日报统计 | 2d |
 | V2.2 | 半自动闭环（核心） | `PatchGenerator`/`PatchApplier`/`GitBranchOperator`/`ReviewPipeline`/`MrPublisher`；多轮自查状态机（≤5 轮）；`fix_record` 扩列；敏感包清单配置 | **1 条真实工单端到端**：ERROR → 补丁 → fix/merge 分支 → MR 挂到 b_merge → 人工合入 → 台账闭环；全流程报告可回放 | 8~10d |
 | V2.3 | 分级治理 + 免审通道 | `auto-merge` 三态配置；变更预算限流（`BudgetGuard`）；自动回滚（`AutoReverter`）；全局熔断（`CircuitBreaker`）；模式成熟度统计 | 日志类/判空类某模式连续 5 次人工确认零回滚后开免审，试运行 1 周零回滚零逃逸 | 5d + 观察 4 周 |
 | V2.4（按需） | 多租户预留 + 接入层 | `LlmClient` 抽 `KeyProvider`/`ModelRouter` 接口（默认单 key 实现，不提前实现按工程路由）；`autofix-spring-boot-starter` 探针模块化评估；Stream 模式群消息驱动（复用 `docs/待启动-群消息回复解析改造方案.md`，触发条件不变） | KeyProvider 接口合入不改变默认行为（回归全绿） | 触发后 2.5d+ |
@@ -60,9 +60,9 @@ SLS ERROR 拉取（多 logstore）
 
 | 服务 | 文件/类 | 改动类型 | 说明 |
 |------|---------|---------|------|
-| autofix-service | ledger/LedgerDb.java | 修改 | 新增 `pattern`、`pattern_case` 建表与迁移（启动时 `CREATE TABLE IF NOT EXISTS`，对旧库增量执行） |
-| autofix-service | ledger/PatternStore.java | 新增 | 模式库 CRUD：`upsert`/`byKey`/`byRiskLevel`/`confirmedPlus(afNo, outcome)` |
-| autofix-service | pipeline/PatternMatcher.java | 新增 | 指纹 → 模式匹配：按 `pattern_key`（异常类型 + 首业务帧）精确匹配，未命中返回 null 走通用诊断路径 |
+| autofix-service | patterns/*.md（新增目录） | 新增 | 模式库声明态载体：markdown + YAML frontmatter（pattern_key / problem_type / root_cause_tpl / fix_tpl / risk_level / verify_gates / status），随工程进版本库，git 可 diff 可 review，agent 与人可直接读写 |
+| autofix-service | ledger/PatternLibrary.java | 新增 | 启动时全量加载 `patterns/` 目录 → 内存 Map（模式量级百级）；`byKey(patternKey)` O(1) 查询；文件解析失败 fail-fast（与台账同纪律） |
+| autofix-service | pipeline/PatternMatcher.java | 新增 | 指纹 → 模式匹配：按 `pattern_key`（异常类型 + 首业务帧锚点，与指纹同口径）精确匹配，未命中返回 null 走通用诊断路径 |
 | autofix-service | llm/DiagnosisPromptBuilder.java | 修改 | 输出契约扩为四要素 + patch 结构（`root_cause` / `impact_scope` / `fix_definition` / `anti_regression` / `patch` / `confidence`，snake_case `@JsonProperty`） |
 | autofix-service | llm/LlmDiagnosis.java | 修改 | 新增四要素字段与内部 record；`confidence < 0.6` 时整体降级为纯诊断（不进补丁流程） |
 | autofix-service | report/ReportWriter.java | 修改 | 新增 `writeRepoCopy(afNo, repoRoot, content)`：`{repo}/.autofix/AF-{afNo}_修复报告.md`；目录不存在则建；写失败不阻断主流程（记 WARN） |
@@ -92,7 +92,7 @@ SLS ERROR 拉取（多 logstore）
 | autofix-service | governance/BudgetGuard.java | 新增 | 变更预算：单 MR ≤80 行、单工程单日自动合并 ≤5、全局进行中 ≤2；超预算即降级人工并记原因 |
 | autofix-service | governance/AutoReverter.java | 新增 | b_merge 冒烟/契约回归红 → 自动 `git revert`（revert commit 亦带 `Fixes: AF-{afNo}` trailer）+ 钉钉通知；回滚 SLO 30 分钟 |
 | autofix-service | governance/CircuitBreaker.java | 新增 | 连续 3 次自动合并引发回滚 → 免审通道全局暂停、`auto-merge` 强制回落 whitelist=∅、告警；人工 `/admin/circuit/reset` 恢复 |
-| autofix-service | ledger/PatternStore.java | 修改 | 成熟度查询：`confirmedCount(patternKey) >= 5 && rollbackRate == 0` 才可入 whitelist |
+| autofix-service | ledger/CaseStats.java | 新增 | 成熟度聚合查询（扫 `pattern_case`）：某模式案例数 ≥5 且回滚率 0 才可入 whitelist；不与模式文件冗余互写 |
 | autofix-service | digest/DigestService.java | 修改 | 日报增加免审合并数/回滚数/熔断状态分节；**免审自动修复不计入治理率与误报率分母**（口径与豁免规则一致） |
 
 ### 3.2 接口设计
@@ -121,19 +121,11 @@ SLS ERROR 拉取（多 logstore）
 ledger.db 为 SQLite，建表语句启动时自动执行（幂等），无 DMS/生产库操作：
 
 ```sql
--- V2.1 模式库
-CREATE TABLE IF NOT EXISTS pattern (
-    pattern_key     TEXT PRIMARY KEY,        -- 异常类型 + 首业务帧（类#方法）
-    problem_type    TEXT NOT NULL,           -- NPE / SQL_TIMEOUT / DUP_KEY / ...
-    root_cause_tpl  TEXT,                    -- 根因模板（prompt 注入）
-    fix_tpl         TEXT,                    -- 修复模板（prompt 注入）
-    risk_level      TEXT NOT NULL,           -- REDLINE / SEMI / AUTO_CANDIDATE
-    verify_gates    TEXT NOT NULL,           -- 逗号分隔 gate 名，如 "compile,unit,diff"
-    confirmed_count INTEGER DEFAULT 0,       -- 人工确认次数（成熟度）
-    status          TEXT DEFAULT 'ACTIVE',   -- ACTIVE / RETIRED
-    created_at      INTEGER, updated_at      INTEGER
-);
+-- V2.1: 无表变更。模式定义放工程内 patterns/*.md(声明态, 随版本库);
+--        根因/修复模板、风险等级、gate 集都在文件里, PatternLibrary 启动加载。
 
+-- V2.2 案例库(执行态): 每次自动修复记一条案例;
+--        成熟度(案例数/回滚率)由聚合查询得出, 不在模式文件里冗余存计数, 避免双写不一致
 CREATE TABLE IF NOT EXISTS pattern_case (
     case_id      INTEGER PRIMARY KEY AUTOINCREMENT,
     pattern_key  TEXT NOT NULL,
@@ -178,6 +170,9 @@ LLM 调用、百炼 key、prompt 组装全部收敛在 autofix-service 单体内
 
 **决策 7：修复动作全部发生在 autofix 专用 worktree**
 `git worktree add` 到仓库同级 `.autofix-wt/{service}`，与开发者工作区物理隔离；失败/回滚直接 `git worktree remove`，零残留。这是 `fallback-to-worktree` 兜底语义的正向强化。
+
+**决策 8：模式库双轨存储——声明态文件、执行态 SQLite（V2.1 采纳）**
+模式**定义**（根因/修复模板、风险等级、gate 集）是知识：放工程内 `patterns/*.md`（YAML frontmatter + markdown 正文），随版本库走——agent 与人可直接读写、git 可 review、脱敏公开时随仓库迁移；运行时由 `PatternLibrary` 启动全量加载（量级百级，内存 Map O(1)），与豁免规则的「yml 声明式 + SQLite 运行时」双轨先例同构。模式**成熟度**（案例数、回滚率）是运行时累积的数据：落 `pattern_case` 表（V2.2）聚合查询，不在文件里冗余存计数——避免文件与库双写不一致。**位置上 patterns/ 放 autofix-service 工程内而非 Qoder skill 目录**：skill reference 只作开发期视图（可做引用型 skill 指向工程路径），工程内文件才是权威源——运行时读取不依赖 Qoder 安装路径，将来部署到服务器或公开 GitHub 时无需搬家。
 
 ### 3.5 上线步骤
 
