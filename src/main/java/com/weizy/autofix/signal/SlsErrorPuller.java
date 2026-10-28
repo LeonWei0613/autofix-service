@@ -39,6 +39,9 @@ public class SlsErrorPuller {
 
     private static final DateTimeFormatter TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
+    /** 只保留该级别: query " ERROR " 是全文匹配, 会命中含 error 字样的 WARN/INFO */
+    private static final String LEVEL_ERROR = "ERROR";
+
     private final AutoFixProperties props;
     private final List<Client> clients = new ArrayList<>();
 
@@ -182,7 +185,7 @@ public class SlsErrorPuller {
                 if (item == null) {
                     continue;
                 }
-                ErrorEvent e = parse(logstore, extractContent(item), item.GetTime());
+                ErrorEvent e = parse(logstore, extractContent(item), item.GetTime(), q.GetSource());
                 if (e != null) {
                     events.add(e);
                 }
@@ -196,9 +199,11 @@ public class SlsErrorPuller {
     }
 
     /**
-     * 解析一条多行日志为结构化事件, 非业务 ERROR(无堆栈/无法识别)返回 null。
+     * 解析一条多行日志为结构化事件, 非 ERROR 级别或无堆栈的返回 null。
+     *
+     * @param source SLS __source__(采集端机器 IP), 环境判定的权威来源
      */
-    ErrorEvent parse(String logstore, String content, long timeSec) {
+    ErrorEvent parse(String logstore, String content, long timeSec, String source) {
         if (content == null || content.isBlank()) {
             return null;
         }
@@ -207,6 +212,11 @@ public class SlsErrorPuller {
         Matcher head = HEAD_LINE.matcher(lines[0].trim());
         if (!head.matches()) {
             // 无法解析首行格式(非标准 pattern 日志), 跳过
+            return null;
+        }
+        // query " ERROR " 为全文匹配, 会命中正文含 error 字样的 WARN/INFO
+        // (如 Dubbo "error code: 1-37"、ZooKeeper "unknown error"), 按级别字段二次校验
+        if (!LEVEL_ERROR.equalsIgnoreCase(head.group(3))) {
             return null;
         }
 
@@ -286,14 +296,21 @@ public class SlsErrorPuller {
                 .stackLines(stack)
                 .businessFrames(bizFrames);
 
-        // logId 与 hostIp
+        // 机器 IP: 以 SLS __source__ 为权威(不依赖日志正文), 无 logId 的错误
+        // (Redis 订阅/MQ 消费/异步线程池/定时任务)同样能定位环境
+        if (source != null && !source.isBlank()) {
+            b.hostIp(source.trim());
+        }
         Matcher logIdM = LOG_ID.matcher(content);
         if (logIdM.find()) {
             String logId = logIdM.group(1);
             b.logId(logId);
-            Matcher ipM = IPV4.matcher(logId);
-            if (ipM.find()) {
-                b.hostIp(ipM.group(1));
+            // __source__ 缺失时才回退到 logId 内嵌 IP
+            if (source == null || source.isBlank()) {
+                Matcher ipM = IPV4.matcher(logId);
+                if (ipM.find()) {
+                    b.hostIp(ipM.group(1));
+                }
             }
         }
 

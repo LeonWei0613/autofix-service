@@ -1,5 +1,6 @@
 package com.weizy.autofix.signal;
 
+import com.weizy.autofix.common.Wildcards;
 import com.weizy.autofix.config.AutoFixProperties;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
@@ -32,18 +33,34 @@ public class FingerprintAggregator {
 
     public List<AggregatedError> aggregate(List<ErrorEvent> events) {
         Map<String, AggregatedError> byFp = new LinkedHashMap<>();
+        int suppressedCount = 0;
         for (ErrorEvent e : events) {
             if (!envMatched(e.getHostIp())) {
                 continue;
             }
+            if (suppressed(e.getExceptionType())) {
+                suppressedCount++;
+                continue;
+            }
             mask(e);
             String fp = fingerprint(e);
-            AggregatedError agg = byFp.computeIfAbsent(fp, k -> AggregatedError.of(fp, e));
-            agg.increase(e);
+            AggregatedError agg = byFp.get(fp);
+            if (agg == null) {
+                // of() 已经把这条事件算作第 1 次, 不能再走 increase ——
+                // 否则每个指纹的频次恒比真实值多 1(只出现过一次的错误卡片上写着"2次"),
+                // 且卡片频次、台账 hit_count、豁免命中计数三处全部跟着偏
+                agg = AggregatedError.of(fp, e);
+                byFp.put(fp, agg);
+            } else {
+                agg.increase(e);
+            }
+            // increase 可能把 last 换成更新的事件, 环境标签跟着重算
+            agg.setEnvLabelText(envLabel(agg.getLast()));
         }
         List<AggregatedError> list = new ArrayList<>(byFp.values());
         list.sort((a, b) -> Long.compare(b.lastSeen, a.lastSeen));
-        log.info("指纹聚合完成: {} 条事件 -> {} 个指纹", events.size(), list.size());
+        log.info("指纹聚合完成: {} 条事件 -> {} 个指纹 (抑制保护性异常 {} 条)",
+                events.size(), list.size(), suppressedCount);
         return list;
     }
 
@@ -68,9 +85,39 @@ public class FingerprintAggregator {
         return false;
     }
 
+    /** 委托给 Wildcards: 豁免规则用同一套通配语义, 不在两处各写一份正则转换 */
     static boolean wildcardMatch(String text, String pattern) {
-        String regex = Pattern.quote(pattern).replace("*", "\\E.*\\Q");
-        return text.matches(regex);
+        return Wildcards.match(text, pattern);
+    }
+
+    /**
+     * 保护性异常抑制: 业务代码主动抛出的挡板/校验异常(如退款额度挡板)属预期行为,
+     * 进入诊断即误报; 批量场景下还会一秒刷屏。
+     */
+    boolean suppressed(String exceptionType) {
+        String list = props.getFilter().getSuppressExceptions();
+        if (list == null || list.isBlank() || exceptionType == null || exceptionType.isBlank()) {
+            return false;
+        }
+        for (String item : list.split(",")) {
+            String p = item.trim();
+            // endsWith: 配置写简单名或全限定名都能命中
+            if (!p.isEmpty() && exceptionType.endsWith(p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 环境标签 = 配置的 env.label + 机器IP; 网段属于哪个环境由配置说了算, 不在代码里硬编码 */
+    String envLabel(ErrorEvent e) {
+        String ip = e == null ? null : e.getHostIp();
+        String label = props.getEnv().getLabel();
+        boolean noLabel = label == null || label.isBlank();
+        if (ip == null || ip.isBlank()) {
+            return noLabel ? "" : label;
+        }
+        return noLabel ? ip : label + "(" + ip + ")";
     }
 
     /** 脱敏: message/exceptionMsg/sql 中手机号打码(本地报告与卡片统一脱敏) */
@@ -91,11 +138,24 @@ public class FingerprintAggregator {
         return MOBILE.matcher(s).replaceAll(m -> m.group().substring(0, 3) + "****" + m.group().substring(7));
     }
 
-    /** 指纹 = md5(异常类型 + 首业务帧); 无业务帧时退化为 异常类型+日志位置 */
+    /**
+     * 指纹 = md5(异常类型 + 稳定锚点)。
+     *
+     * 锚点取 类全名#方法(有业务帧) 或 异常类型@文件名(无帧), **两边都不含行号**。
+     * 行号随发布漂移(实测 PingppCoreServiceImpl 在 master 与 release 分支间差 26 行),
+     * 一旦进指纹: 每次发版同一个未修问题都变成新指纹 -> 去重失效、豁免静默失效、
+     * 自动静默把它误判成已解决。代价: 同方法同异常类型的两个不同 bug 会合并为一个指纹,
+     * 对降噪型系统而言这是可接受的(卡片本来就带整个方法体)。
+     */
     String fingerprint(ErrorEvent e) {
-        String anchor = !e.getBusinessFrames().isEmpty()
-                ? e.getBusinessFrames().get(0)
-                : (e.getExceptionType() + "@" + e.location());
+        String anchor = null;
+        List<String> frames = e.getBusinessFrames();
+        if (frames != null && !frames.isEmpty()) {
+            anchor = StackFrames.locationKey(frames.get(0));
+        }
+        if (anchor == null) {
+            anchor = e.getExceptionType() + "@" + e.stableLocation();
+        }
         return md5(e.getExceptionType() + "|" + anchor);
     }
 
@@ -118,6 +178,8 @@ public class FingerprintAggregator {
         private int count;
         private long firstSeen;
         private long lastSeen;
+        /** 环境标签(由 FingerprintAggregator 按配置计算后注入) */
+        private String envLabelText;
 
         static AggregatedError of(String fp, ErrorEvent e) {
             AggregatedError a = new AggregatedError();
@@ -145,21 +207,30 @@ public class FingerprintAggregator {
 
         public String firstBusinessFrame() {
             List<String> frames = last.getBusinessFrames();
-            return frames.isEmpty() ? null : frames.get(0);
+            return frames == null || frames.isEmpty() ? null : frames.get(0);
+        }
+
+        /**
+         * 跨版本稳定的定位键(类全名#方法), 与指纹锚点同口径。
+         * 豁免规则的 LOCATION 粒度按它匹配, 因此标一次豁免能跨发版持续生效。
+         * 无业务帧时返回 null。
+         */
+        public String anchorKey() {
+            String frame = firstBusinessFrame();
+            return frame == null ? null : StackFrames.locationKey(frame);
         }
 
         /** 调用链(业务帧序列, 最多 5 层) */
         public List<String> callChain() {
             List<String> frames = last.getBusinessFrames();
+            if (frames == null) {
+                return new ArrayList<>();
+            }
             return frames.size() > 5 ? new ArrayList<>(frames.subList(0, 5)) : frames;
         }
 
         public String envLabel() {
-            String ip = last.getHostIp();
-            if (ip == null || ip.isBlank()) {
-                return "未知";
-            }
-            return ip.startsWith("172.16.") ? "预发(" + ip + ")" : ip;
+            return envLabelText == null || envLabelText.isBlank() ? "未知" : envLabelText;
         }
     }
 }

@@ -1,51 +1,116 @@
 package com.weizy.autofix.ledger;
 
-import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.llm.LlmDiagnosis;
 import com.weizy.autofix.signal.FingerprintAggregator;
+import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
- * SQLite 修复台账(单文件, 零运维): 降噪去重依据 + 误报率统计底账。
+ * SQLite 修复台账(单文件, 零运维): 降噪去重依据 + 状态机 + 误报率/治理率统计底账。
+ *
+ * 一个指纹可以有多行(每次推送一行, af_no 为工单号); "当前状态"取该指纹 rowid 最大的一行。
+ * 保留历史行而不是原地更新, 是为了能回溯"这个问题被提醒过几次、每次的结论是什么"。
  */
 @Slf4j
 @Component
 public class FixRecordStore {
 
-    private final AutoFixProperties props;
+    private final LedgerDb db;
 
-    public FixRecordStore(AutoFixProperties props) {
-        this.props = props;
+    public FixRecordStore(LedgerDb db) {
+        this.db = db;
+    }
+
+    /**
+     * 台账一行的只读视图。
+     *
+     * @param anchorKey    稳定定位键(类全名#方法, 不含行号); 标豁免时据此沉淀 LOCATION 规则
+     * @param hitCount     累计命中次数(跨轮累加, 不是单轮)
+     * @param pushCount    累计提醒次数(第几次推送/重推)
+     * @param nextRemindAt 下次允许提醒的时间(epoch 秒); 退避未到期则跳过
+     */
+    public record FixRecord(String afNo, String fingerprint, String service, String env,
+                            String exception, String location, String anchorKey,
+                            int hitCount, int pushCount,
+                            long firstSeen, long lastSeen, String rootCause, String confidence,
+                            ResolveStatus status, String pushStatus, String reportPath,
+                            long nextRemindAt, String note, long createdAt, long updatedAt) {
+
+        /** 一句话摘要, 汇总卡片用 */
+        public String brief() {
+            String cls = exception == null ? "?" : exception.substring(exception.lastIndexOf('.') + 1);
+            return service + " · " + cls + " · " + (location == null ? "?" : location);
+        }
+    }
+
+    /** 全局统计(按指纹当前状态去重后计数) */
+    public record Stats(int open, int fixing, int silent, int resolved,
+                        int ignored, int wontfix, int exempted, int recurred, int archived,
+                        int validBugs, int falsePositives, long totalHits) {
+
+        public int unresolved() {
+            return open + fixing + recurred;
+        }
+
+        public int closed() {
+            return resolved + ignored + wontfix + exempted + archived;
+        }
+
+        /** 误报率 = 误报 / (有效bug + 误报)。豁免不进分母: 它是判对了但不可动 */
+        public String falsePositiveRate() {
+            int denom = validBugs + falsePositives;
+            return denom == 0 ? "—" : String.format("%.0f%%", falsePositives * 100.0 / denom);
+        }
+
+        /** 治理率 = 已解决 / 有效bug */
+        public String resolveRate() {
+            return validBugs == 0 ? "—" : String.format("%.0f%%", resolved * 100.0 / validBugs);
+        }
     }
 
     private Connection open() throws Exception {
-        Path db = Path.of(props.getWorkdir());
-        Files.createDirectories(db);
-        return DriverManager.getConnection("jdbc:sqlite:" + db.resolve("ledger.db"));
+        return db.open();
     }
 
+    /**
+     * 自己管自己的 schema。
+     *
+     * 以前这个方法由 AutoFixPipeline 的 @PostConstruct 调, 现在读台账的不再只有流水线
+     * (还有日报与管理接口), 那种隐式初始化顺序会变成"谁先被创建谁读不到表"的陷阱。
+     */
+    @PostConstruct
     public void init() {
         String ddl = """
                 CREATE TABLE IF NOT EXISTS fix_record (
                   af_no TEXT PRIMARY KEY,
                   fingerprint TEXT NOT NULL,
-                  service TEXT, env TEXT, exception TEXT, location TEXT,
+                  service TEXT, env TEXT, exception TEXT, location TEXT, anchor_key TEXT,
                   hit_count INTEGER, first_seen INTEGER, last_seen INTEGER,
                   root_cause TEXT, confidence TEXT,
                   status TEXT, report_path TEXT,
+                  push_status TEXT, resolve_status TEXT, push_count INTEGER,
+                  next_remind_at INTEGER, note TEXT, resolved_at INTEGER,
                   created_at INTEGER, updated_at INTEGER
                 );
+                """;
+        // 索引必须在 migrate() **之后**建: idx_fix_resolve 引用 resolve_status,
+        // 而这一列是 migrate 才给旧库补上的。放在前面会让旧库升级时直接抛
+        // "no such column: resolve_status", 异常被 catch 后 migrate 根本跑不到,
+        // 列永远加不上 —— 而全新空库因为 CREATE TABLE 一次成型, 测不出这条路径。
+        String indexes = """
                 CREATE INDEX IF NOT EXISTS idx_fix_fp ON fix_record(fingerprint);
+                CREATE INDEX IF NOT EXISTS idx_fix_resolve ON fix_record(resolve_status);
                 """;
         try (Connection c = open(); Statement st = c.createStatement()) {
             for (String sql : ddl.split(";")) {
@@ -53,17 +118,87 @@ public class FixRecordStore {
                     st.execute(sql);
                 }
             }
-            log.info("台账就绪: {}", Path.of(props.getWorkdir()).resolve("ledger.db"));
+            migrate(c);
+            for (String sql : indexes.split(";")) {
+                if (!sql.isBlank()) {
+                    st.execute(sql);
+                }
+            }
+            log.info("台账就绪: {}", db.dbFile());
         } catch (Exception ex) {
-            log.error("台账初始化失败: {}", ex.getMessage());
+            // 这里**不能** fail-open(与 ExemptionStore 的选择相反):
+            // 豁免库挂了顶多是"该静音的没静音", 吵但不漏;
+            // 台账挂了则去重/状态/统计全部失效 —— 每轮把同样的问题重推一遍(刷屏),
+            // 人工标记与日报全是空的。"服务在跑但记账全废"的静默失效比启动失败难发现得多。
+            throw new IllegalStateException("台账初始化失败, 拒绝启动: " + db.dbFile()
+                    + " (库文件损坏或被另一个 AutoFix 进程占用? 备份后删除该文件可让其重建)", ex);
         }
     }
 
+    /**
+     * 幂等 schema 迁移: 老库只有 status(PUSHED/LOCAL_ONLY), 缺状态机相关列。
+     * 用 PRAGMA table_info 判存在再 ALTER, 而不是靠捕获异常——重复启动不该刷错误日志。
+     * 老 status 列保留不删(删列在旧版 SQLite 上不可用), 值迁进 push_status 后不再写入。
+     */
+    private void migrate(Connection c) throws Exception {
+        Set<String> cols = new HashSet<>();
+        try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery("PRAGMA table_info(fix_record)")) {
+            while (rs.next()) {
+                cols.add(rs.getString("name"));
+            }
+        }
+        String[][] adds = {
+                {"push_status", "TEXT"},
+                {"resolve_status", "TEXT"},
+                {"push_count", "INTEGER DEFAULT 1"},
+                {"next_remind_at", "INTEGER DEFAULT 0"},
+                {"note", "TEXT"},
+                {"resolved_at", "INTEGER DEFAULT 0"},
+                // 老行没有锚点键, 只能留 NULL: 行号已随发版漂移, 事后无法可靠反推当时的类#方法
+                {"anchor_key", "TEXT"},
+        };
+        try (Statement st = c.createStatement()) {
+            for (String[] a : adds) {
+                if (!cols.contains(a[0])) {
+                    st.execute("ALTER TABLE fix_record ADD COLUMN " + a[0] + " " + a[1]);
+                    log.info("台账迁移: 新增列 {}", a[0]);
+                }
+            }
+            // 一次性数据迁移: 老行没有 push_status/resolve_status。
+            // 旧表的 status 存的是投递结果, 搬到新列 push_status(新代码里两个状态已拆开)
+            st.executeUpdate("UPDATE fix_record SET push_status=status WHERE push_status IS NULL");
+            // resolve_status 绝不能填 OPEN: 老行的指纹含行号, 与新算法的指纹对不上,
+            // 填 OPEN 会造出永远无法更新的僵尸行, 并按 first_seen 霸占日报"长期未修"名额
+            int archived = st.executeUpdate(
+                    "UPDATE fix_record SET resolve_status='ARCHIVED'," +
+                            " note='指纹算法(锚点去行号)变更前的记录; 同一问题若仍在报错会以新工单重新推送'" +
+                            " WHERE resolve_status IS NULL");
+            if (archived > 0) {
+                log.info("台账迁移: {} 条旧指纹记录已归档(ARCHIVED), 不进入日报与治理统计; " +
+                        "它们对应的问题若仍在报错, 会以新指纹重新开单", archived);
+            }
+            st.executeUpdate("UPDATE fix_record SET push_count=1 WHERE push_count IS NULL OR push_count=0");
+        }
+    }
+
+    /** 兼容旧签名: 默认 OPEN 状态、第 1 次推送 */
     public void insert(String afNo, FingerprintAggregator.AggregatedError agg,
                        Optional<LlmDiagnosis> diagnosis, boolean pushed, String reportPath) {
-        String sql = "INSERT INTO fix_record (af_no, fingerprint, service, env, exception, location," +
-                " hit_count, first_seen, last_seen, root_cause, confidence, status, report_path," +
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+        insert(afNo, agg, diagnosis, pushed, reportPath, ResolveStatus.OPEN, 1, 0);
+    }
+
+    /**
+     * @param resolveStatus 本次推送后的状态(新问题=OPEN, 复发=RECURRED)
+     * @param pushCount     累计第几次提醒
+     * @param nextRemindAt  下次允许提醒时间(epoch 秒), 由退避序列算出
+     */
+    public void insert(String afNo, FingerprintAggregator.AggregatedError agg,
+                       Optional<LlmDiagnosis> diagnosis, boolean pushed, String reportPath,
+                       ResolveStatus resolveStatus, int pushCount, long nextRemindAt) {
+        String sql = "INSERT INTO fix_record (af_no, fingerprint, service, env, exception, location, anchor_key," +
+                " hit_count, first_seen, last_seen, root_cause, confidence, report_path," +
+                " push_status, resolve_status, push_count, next_remind_at, resolved_at," +
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
         long now = System.currentTimeMillis() / 1000;
         try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
             var e = agg.getLast();
@@ -73,53 +208,249 @@ public class FixRecordStore {
             ps.setString(4, agg.envLabel());
             ps.setString(5, e.getExceptionType());
             ps.setString(6, e.location());
-            ps.setInt(7, agg.getCount());
-            ps.setLong(8, agg.getFirstSeen());
-            ps.setLong(9, agg.getLastSeen());
-            ps.setString(10, diagnosis.map(LlmDiagnosis::getRootCause).orElse(null));
-            ps.setString(11, diagnosis.map(LlmDiagnosis::confidenceLabel).orElse(null));
-            ps.setString(12, pushed ? "PUSHED" : "LOCAL_ONLY");
+            ps.setString(7, agg.anchorKey());
+            ps.setInt(8, agg.getCount());
+            ps.setLong(9, agg.getFirstSeen());
+            ps.setLong(10, agg.getLastSeen());
+            ps.setString(11, diagnosis.map(LlmDiagnosis::getRootCause).orElse(null));
+            ps.setString(12, diagnosis.map(LlmDiagnosis::confidenceLabel).orElse(null));
             ps.setString(13, reportPath);
-            ps.setLong(14, now);
-            ps.setLong(15, now);
+            ps.setString(14, pushed ? "PUSHED" : "LOCAL_ONLY");
+            ps.setString(15, resolveStatus.name());
+            ps.setInt(16, pushCount);
+            ps.setLong(17, nextRemindAt);
+            ps.setLong(18, resolveStatus == ResolveStatus.RESOLVED ? now : 0);
+            ps.setLong(19, now);
+            ps.setLong(20, now);
             ps.executeUpdate();
         } catch (Exception ex) {
-            log.error("台账写入失败 {}: {}", afNo, ex.getMessage());
+            // 不能吃掉异常: 台账是降噪去重的唯一依据, 写失败必须让上游知道(否则下一轮重推)
+            throw new IllegalStateException("台账写入失败 " + afNo + ": " + ex.getMessage(), ex);
         }
     }
 
-    /** 指纹最近一次推送时间(epoch 秒), 无则 empty */
-    public Optional<Long> lastPushTime(String fingerprint) {
-        String sql = "SELECT MAX(updated_at) FROM fix_record WHERE fingerprint=? AND status='PUSHED'";
+    /** 工单号是否已存在(发号防重: af_no 是主键, 撞号会静默覆盖或失败) */
+    public boolean exists(String afNo) {
+        String sql = "SELECT 1 FROM fix_record WHERE af_no=? LIMIT 1";
         try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setString(1, fingerprint);
+            ps.setString(1, afNo);
             try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    long t = rs.getLong(1);
-                    if (t > 0) {
-                        return Optional.of(t);
-                    }
-                }
+                return rs.next();
             }
         } catch (Exception ex) {
-            log.error("台账查询失败: {}", ex.getMessage());
+            log.error("台账查重失败 {}: {}", afNo, ex.getMessage());
+            // 查不了就当已存在, 让调用方换一个号(宁可多发号, 不可静默丢记录)
+            return true;
+        }
+    }
+
+    /** 按工单号取当前行; 管理接口靠它拿 fingerprint 与 anchorKey(标豁免时要沉淀 LOCATION 规则) */
+    public Optional<FixRecord> byAfNo(String afNo) {
+        String sql = "SELECT * FROM fix_record WHERE af_no=? LIMIT 1";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, afNo);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(read(rs)) : Optional.empty();
+            }
+        } catch (Exception ex) {
+            log.error("按工单号查询失败 {}: {}", afNo, ex.getMessage());
         }
         return Optional.empty();
     }
 
-    /** 重复指纹: 只累计计数不重推 */
-    public void bump(String fingerprint, int count, long lastSeen) {
-        String sql = "UPDATE fix_record SET hit_count=?, last_seen=?, updated_at=? WHERE fingerprint=? " +
-                "AND af_no=(SELECT af_no FROM fix_record WHERE fingerprint=? ORDER BY updated_at DESC LIMIT 1)";
+    /** 指纹的当前状态行(rowid 最大者); 无记录返回 empty(= 新问题) */
+    public Optional<FixRecord> latestByFingerprint(String fingerprint) {
+        String sql = "SELECT * FROM fix_record WHERE fingerprint=? ORDER BY rowid DESC LIMIT 1";
         try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
-            ps.setInt(1, count);
+            ps.setString(1, fingerprint);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(read(rs)) : Optional.empty();
+            }
+        } catch (Exception ex) {
+            log.error("台账查询失败 {}: {}", fingerprint, ex.getMessage());
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * 重复指纹: 累计计数不重推。
+     * hit_count 用 += 累加而不是覆盖——原来直接 set 成"本轮命中数", 会把历史总量冲掉,
+     * 汇总卡上的"累计 N 次"就永远只是最近一轮的量。
+     */
+    public void bump(String fingerprint, int countDelta, long lastSeen) {
+        String sql = "UPDATE fix_record SET hit_count=COALESCE(hit_count,0)+?, last_seen=?, updated_at=? " +
+                "WHERE rowid=(SELECT MAX(rowid) FROM fix_record WHERE fingerprint=?)";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setInt(1, countDelta);
             ps.setLong(2, lastSeen);
             ps.setLong(3, System.currentTimeMillis() / 1000);
             ps.setString(4, fingerprint);
-            ps.setString(5, fingerprint);
             ps.executeUpdate();
         } catch (Exception ex) {
             log.error("台账累计失败: {}", ex.getMessage());
         }
+    }
+
+    /**
+     * 人工/自动改状态(作用于该指纹的最新一行)。
+     *
+     * @return 是否真的改到了行(false 说明指纹不存在, 调用方应报"找不到工单")
+     */
+    public boolean markStatus(String fingerprint, ResolveStatus status, String note) {
+        String sql = "UPDATE fix_record SET resolve_status=?, note=?, updated_at=?, " +
+                "resolved_at=CASE WHEN ? THEN ? ELSE COALESCE(resolved_at,0) END " +
+                "WHERE rowid=(SELECT MAX(rowid) FROM fix_record WHERE fingerprint=?)";
+        long now = System.currentTimeMillis() / 1000;
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, status.name());
+            ps.setString(2, note);
+            ps.setLong(3, now);
+            ps.setBoolean(4, status.closed());
+            ps.setLong(5, now);
+            ps.setString(6, fingerprint);
+            return ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("状态更新失败 {} -> {}: {}", fingerprint, status, ex.getMessage());
+            return false;
+        }
+    }
+
+    /** 按工单号改状态(接口层用 af_no 定位更直观, 内部转成指纹) */
+    public boolean markStatusByAfNo(String afNo, ResolveStatus status, String note) {
+        String sql = "SELECT fingerprint FROM fix_record WHERE af_no=? LIMIT 1";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, afNo);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return false;
+                }
+                return markStatus(rs.getString(1), status, note);
+            }
+        } catch (Exception ex) {
+            log.error("按工单号改状态失败 {}: {}", afNo, ex.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 自动静默探测: OPEN/RECURRED 且 last_seen 早于阈值的 -> SILENT。
+     *
+     * 只动这两个状态: FIXING 有人在修不该被机器改判, 终态已经关了不用再动。
+     * 调用方必须自己把住安全门(拉取成功 + 本轮有事件 + 游标在推进),
+     * 否则拉取链路一挂, 所有问题都会被误判成"已解决"。
+     *
+     * @param silenceBefore last_seen 早于该时刻(epoch 秒)才算静默
+     * @return 转了状态的条数
+     */
+    public int autoSilence(long silenceBefore) {
+        String sql = "UPDATE fix_record SET resolve_status='SILENT', updated_at=?, " +
+                "note='自动探测: 连续未复现(阈值由 status.silence-hours 控制)' " +
+                "WHERE resolve_status IN ('OPEN','RECURRED') AND COALESCE(last_seen,0) < ? " +
+                "AND rowid IN (SELECT MAX(rowid) FROM fix_record GROUP BY fingerprint)";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setLong(1, System.currentTimeMillis() / 1000);
+            ps.setLong(2, silenceBefore);
+            int n = ps.executeUpdate();
+            if (n > 0) {
+                log.info("自动静默: {} 个问题连续未复现, 转 SILENT 待确认", n);
+            }
+            return n;
+        } catch (Exception ex) {
+            log.error("自动静默探测失败: {}", ex.getMessage());
+            return 0;
+        }
+    }
+
+    /** SILENT 满期自动转正 RESOLVED(仍会因复现而转 RECURRED, 不是终点) */
+    public int autoResolve(long silentBefore) {
+        String sql = "UPDATE fix_record SET resolve_status='RESOLVED', resolved_at=?, updated_at=?, " +
+                "note='静默期满自动转正(阈值由 status.auto-resolve-days 控制)' " +
+                "WHERE resolve_status='SILENT' AND COALESCE(updated_at,0) < ? " +
+                "AND rowid IN (SELECT MAX(rowid) FROM fix_record GROUP BY fingerprint)";
+        long now = System.currentTimeMillis() / 1000;
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setLong(1, now);
+            ps.setLong(2, silentBefore);
+            int n = ps.executeUpdate();
+            if (n > 0) {
+                log.info("静默期满: {} 个问题自动转 RESOLVED", n);
+            }
+            return n;
+        } catch (Exception ex) {
+            log.error("静默转正失败: {}", ex.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * 当前快照: 每个指纹取最新一行。汇总卡片与统计都基于它,
+     * 不能直接 SELECT * —— 那样同一个问题会按历史推送次数重复计数。
+     */
+    public List<FixRecord> currentSnapshot() {
+        String sql = "SELECT * FROM fix_record WHERE rowid IN " +
+                "(SELECT MAX(rowid) FROM fix_record GROUP BY fingerprint) ORDER BY updated_at DESC";
+        List<FixRecord> out = new ArrayList<>();
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                out.add(read(rs));
+            }
+        } catch (Exception ex) {
+            log.error("台账快照查询失败: {}", ex.getMessage());
+        }
+        return out;
+    }
+
+    /** 全局统计(按指纹去重) */
+    public Stats stats() {
+        int open = 0, fixing = 0, silent = 0, resolved = 0, ignored = 0, wontfix = 0, exempted = 0, recurred = 0;
+        int archived = 0;
+        int valid = 0, fp = 0;
+        long hits = 0;
+        for (FixRecord r : currentSnapshot()) {
+            hits += r.hitCount();
+            if (r.status().countsAsValidBug()) {
+                valid++;
+            } else if (r.status() == ResolveStatus.IGNORED) {
+                fp++;
+            }
+            switch (r.status()) {
+                case OPEN -> open++;
+                case FIXING -> fixing++;
+                case SILENT -> silent++;
+                case RESOLVED -> resolved++;
+                case IGNORED -> ignored++;
+                case WONTFIX -> wontfix++;
+                case EXEMPTED -> exempted++;
+                case RECURRED -> recurred++;
+                case ARCHIVED -> archived++;
+            }
+        }
+        return new Stats(open, fixing, silent, resolved, ignored, wontfix, exempted, recurred,
+                archived, valid, fp, hits);
+    }
+
+    private FixRecord read(ResultSet rs) throws Exception {
+        return new FixRecord(
+                rs.getString("af_no"),
+                rs.getString("fingerprint"),
+                rs.getString("service"),
+                rs.getString("env"),
+                rs.getString("exception"),
+                rs.getString("location"),
+                rs.getString("anchor_key"),
+                rs.getInt("hit_count"),
+                Math.max(1, rs.getInt("push_count")),
+                rs.getLong("first_seen"),
+                rs.getLong("last_seen"),
+                rs.getString("root_cause"),
+                rs.getString("confidence"),
+                ResolveStatus.parse(rs.getString("resolve_status")),
+                rs.getString("push_status"),
+                rs.getString("report_path"),
+                rs.getLong("next_remind_at"),
+                rs.getString("note"),
+                rs.getLong("created_at"),
+                rs.getLong("updated_at"));
     }
 }

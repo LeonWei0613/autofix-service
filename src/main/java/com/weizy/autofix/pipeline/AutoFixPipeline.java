@@ -6,14 +6,15 @@ import com.weizy.autofix.card.DingTalkCardSender;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.context.CodeContext;
 import com.weizy.autofix.context.CodeContextProvider;
+import com.weizy.autofix.exempt.ExemptionStore;
 import com.weizy.autofix.ledger.FixRecordStore;
+import com.weizy.autofix.ledger.ResolveStatus;
 import com.weizy.autofix.llm.LlmClient;
 import com.weizy.autofix.llm.LlmDiagnosis;
 import com.weizy.autofix.report.ReportWriter;
 import com.weizy.autofix.signal.ErrorEvent;
 import com.weizy.autofix.signal.FingerprintAggregator;
 import com.weizy.autofix.signal.SlsErrorPuller;
-import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -22,13 +23,20 @@ import org.springframework.stereotype.Component;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 /**
- * 主流水线: 拉取 -> 指纹聚合 -> 降噪去重 -> 代码上下文 -> LLM 诊断 -> 卡片推送 -> 报告/台账。
+ * 主流水线: 拉取 -> 指纹聚合 -> 豁免拦截 -> 状态感知退避 -> 代码上下文 -> LLM 诊断
+ * -> 卡片推送 -> 报告/台账。
+ *
+ * 两个降噪环节的顺序是有讲究的: 豁免与退避都必须在建上下文、调 LLM **之前**,
+ * 否则“不推送”只是省了卡片, 最贵的 git 读文件与模型调用照样跑了一遍。
+ *
  * 全部处理成功后才推进游标; 单条失败不影响其他条目。
  */
 @Slf4j
@@ -45,14 +53,10 @@ public class AutoFixPipeline {
     private final DingTalkCardSender cardSender;
     private final ReportWriter reportWriter;
     private final FixRecordStore ledger;
+    private final ExemptionStore exemptions;
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
-
-    @PostConstruct
-    public void init() {
-        ledger.init();
-    }
 
     @Scheduled(fixedDelayString = "${autofix.schedule.fixed-delay-ms:1800000}", initialDelayString = "15000")
     public void scheduledRun() {
@@ -61,40 +65,89 @@ public class AutoFixPipeline {
 
     /** 执行一轮; 返回结果摘要(供 /run/now 展示) */
     public Map<String, Object> runOnce() {
+        return runOnce(false);
+    }
+
+    /**
+     * @param dryRun 试跑: 忽略且不推进游标、绕过去重、不推卡片、不写台账,
+     *               报告落 reports/dryrun/。用于改完代码后做端到端验证:
+     *               不往钉钉群刷消息, 也不污染台账(台账是降噪去重的唯一依据,
+     *               试跑写进去会把后续真实推送压掉)。
+     *               代价: 会对窗口内每个指纹都调一次 LLM。
+     */
+    public Map<String, Object> runOnce(boolean dryRun) {
         Map<String, Object> summary = new HashMap<>();
         if (!running.compareAndSet(false, true)) {
             summary.put("status", "BUSY");
             return summary;
         }
         long to = System.currentTimeMillis() / 1000;
-        long from = loadCursor(props.getSls().getLookbackMinutes() * 60L, to);
+        // 试跑固定用回看窗口: 真实游标已被定时任务推到刚才, 不重置就拉不到历史错误
+        long from = dryRun ? to - props.getSls().getLookbackMinutes() * 60L
+                : loadCursor(props.getSls().getLookbackMinutes() * 60L, to);
         try {
             List<ErrorEvent> events = puller.pull(from, to);
             List<FingerprintAggregator.AggregatedError> aggs = aggregator.aggregate(events);
             int pushed = 0;
             int deduped = 0;
             int failed = 0;
+            int exempted = 0;
+            int exemptedEvents = 0;
+            // 规则 -> 命中事件数: 汇总卡与 /run/now 靠它回答"哪条豁免规则吞得最多"
+            Map<String, Integer> exemptByRule = new LinkedHashMap<>();
+            List<String> failedItems = new ArrayList<>();
+            List<String> dryRunReports = new ArrayList<>();
             for (FingerprintAggregator.AggregatedError agg : aggs) {
                 try {
-                    Outcome o = processOne(agg);
-                    if (o == Outcome.PUSHED) {
-                        pushed++;
-                    } else if (o == Outcome.DEDUPED) {
-                        deduped++;
+                    Result r = processOne(agg, dryRun);
+                    switch (r.outcome()) {
+                        case PUSHED -> pushed++;
+                        case DEDUPED -> deduped++;
+                        case EXEMPTED -> {
+                            exempted++;
+                            exemptedEvents += agg.getCount();
+                            exemptByRule.merge(r.note(), agg.getCount(), Integer::sum);
+                        }
+                        case DRY_RUN -> dryRunReports.add(r.reportPath());
                     }
                 } catch (Exception ex) {
                     failed++;
+                    // 失败项进摘要: 不依赖日志文件也能从 /run/now 看到哪条没处理成
+                    failedItems.add(agg.getLast().getLogstore() + "/"
+                            + agg.getLast().getExceptionType() + ": " + ex.getMessage());
                     log.error("[{}] 处理失败: {}", agg.getFingerprint(), ex.getMessage(), ex);
                 }
             }
-            saveCursor(to);
+            warnIfExemptionSwallowsTooMuch(events.size(), exemptedEvents, exemptByRule);
+            // 状态自动推进必须在游标落盘前: 一旦 saveCursor 成功而推进失败,
+            // 下一轮的 last_seen 已经刷新, 静默阈值会被推远, 问题永远转不成 SILENT
+            Map<String, Integer> autoStatus = dryRun ? Map.of() : advanceResolveStatus(events.size());
+            // 试跑不动游标: 否则真实定时任务会跳过这段窗口, 造成永久漏报
+            if (!dryRun) {
+                saveCursor(to);
+            }
             summary.put("status", "OK");
+            summary.put("dryRun", dryRun);
             summary.put("window", SlsErrorPuller.format(from) + " ~ " + SlsErrorPuller.format(to));
             summary.put("events", events.size());
             summary.put("fingerprints", aggs.size());
             summary.put("pushed", pushed);
             summary.put("deduped", deduped);
+            summary.put("exempted", exempted);
             summary.put("failed", failed);
+            if (exemptedEvents > 0) {
+                summary.put("exemptedEvents", exemptedEvents);
+                summary.put("exemptByRule", exemptByRule);
+            }
+            if (!autoStatus.isEmpty()) {
+                summary.putAll(autoStatus);
+            }
+            if (!failedItems.isEmpty()) {
+                summary.put("failedItems", failedItems);
+            }
+            if (!dryRunReports.isEmpty()) {
+                summary.put("dryRunReports", dryRunReports);
+            }
             log.info("本轮完成: {}", summary);
         } catch (Exception ex) {
             log.error("拉取失败(游标不推进): {}", ex.getMessage());
@@ -106,32 +159,246 @@ public class AutoFixPipeline {
         return summary;
     }
 
-    enum Outcome {PUSHED, DEDUPED}
+    /**
+     * 单条处理结果。用 record 而不是把字段挂在 enum 上:
+     * enum 常量是单例, 往它身上写字段会让多条结果互相覆盖(只剩最后一条)。
+     *
+     * @param note EXEMPTED 时是命中的规则标识, 其余情况是决策原因(仅供日志与摘要)
+     */
+    record Result(Outcome outcome, String reportPath, String note) {
+    }
 
-    Outcome processOne(FingerprintAggregator.AggregatedError agg) {
-        // 降噪: 指纹在 re-push-hours 内推送过 -> 只累计
-        Optional<Long> lastPush = ledger.lastPushTime(agg.getFingerprint());
-        long nowSec = System.currentTimeMillis() / 1000;
-        if (lastPush.isPresent() && nowSec - lastPush.get() < props.getDedup().getRePushHours() * 3600L) {
-            ledger.bump(agg.getFingerprint(), agg.getCount(), agg.getLastSeen());
-            log.info("[{}] 降噪: {}h 内已推送过, 仅累计计数({})", agg.getFingerprint(),
-                    props.getDedup().getRePushHours(), agg.getCount());
-            return Outcome.DEDUPED;
+    enum Outcome {PUSHED, DEDUPED, EXEMPTED, DRY_RUN}
+
+    /**
+     * 推送决策。把"要不要推"与"推完是什么状态"一次算完,
+     * 避免调用方两处各判一次导致口径分叉。
+     *
+     * @param status    本次之后的解决状态; **null 表示保持原状**(仅 SILENT 复现需要改回 OPEN)
+     * @param pushCount 本次是第几次提醒; push=false 时沿用原值(没提醒就不该涨计数)
+     */
+    record Decision(boolean push, ResolveStatus status, int pushCount, String reason) {
+    }
+
+    Result processOne(FingerprintAggregator.AggregatedError agg, boolean dryRun) {
+        // ① 豁免拦截。放在最前面: 命中就不建上下文、不调 LLM, 这两步是整条链路最贵的
+        // (git 多引用逐个读文件 + 一次大模型调用)。试跑仍然跑匹配但不计数不改台账,
+        // 否则无法验证"这条规则到底能不能拦住它"。
+        Optional<ExemptionStore.Rule> hit = exemptions.match(agg);
+        if (hit.isPresent()) {
+            ExemptionStore.Rule rule = hit.get();
+            if (!dryRun) {
+                applyExemption(agg, rule);
+            }
+            log.info("[{}] 豁免{}: {} 本轮 {} 次, 原因={}", agg.getFingerprint(),
+                    dryRun ? "(试跑不计数)" : "", rule.label(), agg.getCount(), rule.reason());
+            return new Result(Outcome.EXEMPTED, null, rule.label());
         }
 
-        String afNo = reportWriter.nextAfNo();
+        // ② 状态感知退避。试跑绕开: 否则验证时历史指纹全被挡下, 什么都看不到
+        Decision d = dryRun ? new Decision(true, ResolveStatus.OPEN, 1, "试跑")
+                : decide(ledger.latestByFingerprint(agg.getFingerprint()));
+        if (!d.push()) {
+            if (!dryRun) {
+                ledger.bump(agg.getFingerprint(), agg.getCount(), agg.getLastSeen());
+                if (d.status() != null) {
+                    ledger.markStatus(agg.getFingerprint(), d.status(), d.reason());
+                }
+            }
+            log.info("[{}] 不推送({}), 仅累计 {} 次", agg.getFingerprint(), d.reason(), agg.getCount());
+            return new Result(Outcome.DEDUPED, null, d.reason());
+        }
+
+        String afNo = dryRun ? reportWriter.nextDryRunNo() : nextFreeAfNo();
         CodeContext ctx = contextProvider.build(agg);
         Optional<LlmDiagnosis> diagnosis = llmClient.diagnose(agg, ctx);
         // 工单与卡片引用的真实落盘路径(与 ReportWriter 写入位置一致)
-        String reportPath = Path.of(props.getWorkdir(), "reports", afNo + ".md").toString();
+        String reportPath = reportWriter.reportDir(dryRun).resolve(afNo + ".md").toString();
 
-        String card = cardBuilder.build(afNo, agg, ctx, diagnosis, reportPath);
+        String card = cardBuilder.build(afNo, agg, ctx, diagnosis, reportPath, statusLine(d, dryRun));
+        // 先落报告再推送: 推送是不可逆动作, 报告必须先存在,
+        // 否则一旦后续环节抛异常, 群里会留下一张无据可查、也不进台账的孤卡片
+        reportWriter.write(afNo, agg, ctx, diagnosis, card, dryRun);
+        if (dryRun) {
+            // 卡片仍构造但不发: 构造本身也是要验证的一环(模板/转义/长度截断)
+            log.info("[dry-run][{}] 完成: 诊断={} 报告={}", afNo,
+                    diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", reportPath);
+            return new Result(Outcome.DRY_RUN, reportPath, d.reason());
+        }
         boolean sent = cardSender.send(card);
-        reportWriter.write(afNo, agg, ctx, diagnosis, card);
-        ledger.insert(afNo, agg, diagnosis, sent, reportPath);
-        log.info("[{}] 完成: 诊断={} 推送={}", afNo,
-                diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", sent);
-        return Outcome.PUSHED;
+        long nowSec = System.currentTimeMillis() / 1000;
+        ledger.insert(afNo, agg, diagnosis, sent, reportPath,
+                d.status(), d.pushCount(), nextRemindAt(d.pushCount(), nowSec));
+        log.info("[{}] 完成: 第{}次提醒({}) 状态={} 诊断={} 推送={}", afNo, d.pushCount(), d.reason(),
+                d.status(), diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", sent);
+        return new Result(Outcome.PUSHED, reportPath, d.reason());
+    }
+
+    /**
+     * 状态机决策: 该不该推、推完是什么状态。
+     *
+     * 与"纯时间窗去重"的区别在于它读得懂人的结论:
+     * 已解决/误报/不修的问题又出现 = 结论被推翻, 必须立刻重推(不看退避);
+     * 有人在修(FIXING)的不催; 未修的按退避越推越疏, 而不是每 24h 刷一次。
+     */
+    Decision decide(Optional<FixRecordStore.FixRecord> prev) {
+        long nowSec = System.currentTimeMillis() / 1000;
+        if (prev.isEmpty()) {
+            return new Decision(true, ResolveStatus.OPEN, 1, "新问题");
+        }
+        FixRecordStore.FixRecord p = prev.get();
+        ResolveStatus st = p.status();
+        int nextCount = p.pushCount() + 1;
+
+        if (st.terminal()) {
+            // 退避是为"已知未修"设计的, 不适用于"以为修好了 / 以为不用修":
+            // 结论被推翻要马上让人知道, 等到退避到期才说就晚了
+            return new Decision(true, ResolveStatus.RECURRED, nextCount, st + " 后复发");
+        }
+        if (st == ResolveStatus.FIXING) {
+            return new Decision(false, null, p.pushCount(), "已标记处理中");
+        }
+        if (st == ResolveStatus.SILENT) {
+            // 自动静默的猜测被推翻。不推也得把状态拉回 OPEN:
+            // autoSilence 只处理 OPEN/RECURRED, 留在 SILENT 会让它永远卡在"待确认已解决",
+            // 而它其实还在持续报错
+            boolean due = nowSec >= p.nextRemindAt();
+            return new Decision(due, ResolveStatus.OPEN, due ? nextCount : p.pushCount(),
+                    due ? "静默期复现" : "静默期复现但退避未到");
+        }
+        // OPEN / RECURRED: 退避未到期就只累计
+        if (nowSec < p.nextRemindAt()) {
+            return new Decision(false, null, p.pushCount(), "退避中(已提醒 " + p.pushCount() + " 次)");
+        }
+        return new Decision(true, st, nextCount, "退避到期仍复现");
+    }
+
+    /** 卡片上的状态提示行; 首次推送不加(新卡片本来就是新问题, 多一行反而噪) */
+    private String statusLine(Decision d, boolean dryRun) {
+        if (dryRun) {
+            return "🧪 试跑卡片(未入台账、未推群)";
+        }
+        if (d.status() == ResolveStatus.RECURRED) {
+            return "⚠️ 复发: 此前已标记结束却又出现, 第 " + d.pushCount() + " 次提醒 · " + d.reason();
+        }
+        if (d.pushCount() > 1) {
+            return "🔁 第 " + d.pushCount() + " 次提醒(仍未处理) · " + d.reason();
+        }
+        return null;
+    }
+
+    /**
+     * 第 pushCount 次提醒之后, 下次允许提醒的时刻。
+     * 序列用尽后固定用最后一个值(不回到第一个): 长期未修的问题应该越催越疏,
+     * 而不是催到第五次突然又变密 —— 那样反而会把人训练成无视这个群。
+     */
+    long nextRemindAt(int pushCount, long nowSec) {
+        return nowSec + backoffHours(pushCount) * 3600L;
+    }
+
+    int backoffHours(int pushCount) {
+        int fallback = Math.max(1, props.getDedup().getRePushHours());
+        String raw = props.getDedup().getRemindBackoffHours();
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        List<Integer> seq = new ArrayList<>();
+        for (String part : raw.split(",")) {
+            try {
+                int h = Integer.parseInt(part.trim());
+                if (h > 0) {
+                    seq.add(h);
+                }
+            } catch (NumberFormatException ignored) {
+                // 配置里写坏一个值不该让整条退避失效, 跳过继续解析其余的
+            }
+        }
+        if (seq.isEmpty()) {
+            return fallback;
+        }
+        int idx = Math.min(Math.max(pushCount - 1, 0), seq.size() - 1);
+        return seq.get(idx);
+    }
+
+    /**
+     * 命中豁免后的落账: 只累计, 不建上下文、不调 LLM、不发卡。
+     *
+     * 已推送过的老工单一并转 EXEMPTED, 否则它会一直躺在汇总卡的"待处理"里,
+     * 而规则明明已经说了不治理。只改非终态: RESOLVED/IGNORED/WONTFIX 是已下过的结论,
+     * FIXING 是有人在修, 都不该被一条豁免规则覆盖掉。
+     *
+     * 从未推送过的问题不占工单号、不写台账 —— 它的命中统计只留在 exemption 表里,
+     * 否则台账会被一堆从未提醒过的"幽灵工单"灌满。
+     */
+    private void applyExemption(FingerprintAggregator.AggregatedError agg, ExemptionStore.Rule rule) {
+        exemptions.recordHit(rule, agg.getCount());
+        ledger.latestByFingerprint(agg.getFingerprint()).ifPresent(p -> {
+            ledger.bump(agg.getFingerprint(), agg.getCount(), agg.getLastSeen());
+            ResolveStatus st = p.status();
+            if (st == ResolveStatus.OPEN || st == ResolveStatus.RECURRED || st == ResolveStatus.SILENT) {
+                ledger.markStatus(agg.getFingerprint(), ResolveStatus.EXEMPTED,
+                        "命中豁免规则 " + rule.label() + ": " + rule.reason());
+            }
+        });
+    }
+
+    /**
+     * 自动推进解决状态, 带三重安全门。
+     *
+     * 少一道门都可能把"还在报的问题"误判成已解决, 而这个误判是静默的 ——
+     * 台账上写着 RESOLVED, 群里再没有卡片, 没人会去质疑。所以取向是宁可不动, 不可错动:
+     *   ① 拉取没抛异常(能走到这里说明成立)
+     *   ② 本轮确实拿到了事件 —— SLS 查询条件写错/授权失效时返回的是**空结果而不是异常**,
+     *      没有这道门, 一次静默故障就能把整个台账刷成"已解决"
+     *   ③ 非试跑(试跑不许改台账)
+     *
+     * 代价: 生产真的很安静、整轮 0 事件时, 静默判定顺延到下一个有事件的轮次。
+     * 这个延迟可以接受, 误判成已解决不可以。
+     */
+    private Map<String, Integer> advanceResolveStatus(int eventCount) {
+        if (!props.getStatus().isAutoDetectEnabled()) {
+            return Map.of();
+        }
+        if (eventCount <= 0) {
+            log.debug("本轮无事件, 跳过自动静默判定(无法区分'真没错误'与'拉取链路挂了')");
+            return Map.of();
+        }
+        long nowSec = System.currentTimeMillis() / 1000;
+        int silenced = ledger.autoSilence(nowSec - props.getStatus().getSilenceHours() * 3600L);
+        int resolved = ledger.autoResolve(nowSec - props.getStatus().getAutoResolveDays() * 86400L);
+        Map<String, Integer> out = new HashMap<>();
+        if (silenced > 0) {
+            out.put("autoSilenced", silenced);
+        }
+        if (resolved > 0) {
+            out.put("autoResolved", resolved);
+        }
+        return out;
+    }
+
+    /**
+     * 豁免占比告警。豁免最危险的失效方式不是"没豁免掉", 而是"悄悄吞掉了真问题",
+     * 所以占比必须有个阈值把声音发出来, 而不是只在库里静静累计。
+     */
+    private void warnIfExemptionSwallowsTooMuch(int events, int exemptedEvents, Map<String, Integer> byRule) {
+        if (events <= 0 || exemptedEvents <= 0) {
+            return;
+        }
+        int percent = (int) Math.round(exemptedEvents * 100.0 / events);
+        int threshold = props.getExempt().getAlertRatioPercent();
+        if (percent >= threshold) {
+            log.warn("本轮 {}% 的事件({}/{})被豁免规则吞掉, 已超阈值 {}% —— 请复核规则是否过宽: {}",
+                    percent, exemptedEvents, events, threshold, byRule);
+        }
+    }
+
+    /** 发号防重: 与台账已有 af_no 冲突就继续发下一个(af_no 是主键, 撞号会丢记录) */
+    private String nextFreeAfNo() {
+        String afNo = reportWriter.nextAfNo();
+        for (int i = 0; i < 50 && ledger.exists(afNo); i++) {
+            afNo = reportWriter.nextAfNo();
+        }
+        return afNo;
     }
 
     private long loadCursor(long defaultBackSec, long now) {

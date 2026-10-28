@@ -3,7 +3,9 @@ package com.weizy.autofix.config;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -19,8 +21,13 @@ public class AutoFixProperties {
     private Llm llm = new Llm();
     private DingTalk dingtalk = new DingTalk();
     private Dedup dedup = new Dedup();
+    private Filter filter = new Filter();
     private Schedule schedule = new Schedule();
     private Dgate dgate = new Dgate();
+    private Git git = new Git();
+    private Status status = new Status();
+    private Digest digest = new Digest();
+    private Exempt exempt = new Exempt();
 
     /** logstore -> 本地仓库路径, 代码上下文源(只读) */
     private Map<String, String> repos = new LinkedHashMap<>();
@@ -36,7 +43,12 @@ public class AutoFixProperties {
         private String project = "prod-xiaolu-logback";
         /** 逗号分隔 */
         private String logstores = "cloudonlineapi";
-        private String query = "\" ERROR \" logId";
+        /**
+         * SLS 全文查询语句。
+         * 禁加 logId 等 AND 条件: 定时任务/MQ 消费/Redis 订阅/异步线程池的 ERROR 无 logId,
+         * 加了会整类漏报。级别过滤由 SlsErrorPuller.parse() 按解析出的级别字段二次校验。
+         */
+        private String query = "\" ERROR \"";
         /** 无游标时首次回看窗口 */
         private int lookbackMinutes = 60;
     }
@@ -45,6 +57,8 @@ public class AutoFixProperties {
     public static class Env {
         /** 网段通配(逗号分隔); 空表示不过滤 */
         private String ipFilters = "";
+        /** 环境标签(展示用), 如 生产/预发; 空则只显示机器 IP。网段语义由配置决定, 不写死在代码里 */
+        private String label = "";
     }
 
     @Data
@@ -70,8 +84,76 @@ public class AutoFixProperties {
 
     @Data
     public static class Dedup {
-        /** 同一指纹重推最小间隔(小时) */
+        /** 同一指纹重推最小间隔(小时); 仅在 remindBackoffHours 为空时作兜底 */
         private int rePushHours = 24;
+        /**
+         * OPEN 状态的提醒退避序列(小时, 逗号分隔)。
+         * 第 N 次推送后隔 backoff[N-1] 小时才允许再提醒, 超出序列长度用最后一个值。
+         * 目的: 未修的问题不该每 24h 刷一次群(一周 7 张同样的卡片),
+         * 但也不能彻底沉默——退避后每次提醒都带累计次数, 反而更能推动人去修。
+         */
+        private String remindBackoffHours = "24,72,168";
+    }
+
+    /** 问题解决状态机: 自动静默探测与转正 */
+    @Data
+    public static class Status {
+        /** 是否启用自动静默探测(关闭后只能人工标状态) */
+        private boolean autoDetectEnabled = true;
+        /**
+         * 连续多少小时未复现 -> 自动转 SILENT(待确认已解决)。
+         * 必须设得比低频错误的周期长: 一个日级错误若用 24h 会 OPEN/SILENT 反复横跳。
+         */
+        private int silenceHours = 72;
+        /** SILENT 满多少天 -> 自动转 RESOLVED(不再进待确认清单) */
+        private int autoResolveDays = 7;
+    }
+
+    /** 每日状态汇总卡片: webhook 机器人改不了已发消息, 只能新发一张反映全局的 */
+    @Data
+    public static class Digest {
+        private boolean enabled = true;
+        /** Spring cron 表达式, 默认每天 09:00 */
+        private String cron = "0 0 9 * * ?";
+        /** 无任何未关闭项时是否仍发(心跳价值: 证明拉取与推送链路还活着) */
+        private boolean sendWhenEmpty = true;
+        /** 长期未修 Top N */
+        private int topStale = 3;
+    }
+
+    /**
+     * 豁免: 确有问题但业务上不治理(历史功能不能随便改/风险已接受)。
+     *
+     * 与 IGNORED(误报)必须分开统计: 误报是工具判错了, 计入误报率;
+     * 豁免是工具判对了但不可动, 计入误报率会白白拉低工具质量指标。
+     * 两者都不提醒, 但豁免项仍累计命中次数, 命中激增时在汇总卡高亮。
+     */
+    @Data
+    public static class Exempt {
+        private boolean enabled = true;
+        /** 声明式规则(随工程进版本库); 运行时通过 HTTP 加的规则存 SQLite, 两处合并生效 */
+        private List<Rule> rules = new ArrayList<>();
+        /** 单轮豁免命中占总事件比例超过该值时, 在汇总卡里告警(防止豁免变成黑洞) */
+        private int alertRatioPercent = 50;
+
+        @Data
+        public static class Rule {
+            /** FINGERPRINT | EXCEPTION | LOCATION | SQL_TABLE | MESSAGE_REGEX */
+            private String scope = "";
+            private String pattern = "";
+            /** 豁免原因(必填: 无原因就无法事后审计这条规则该不该继续生效) */
+            private String reason = "";
+        }
+    }
+
+    /** 信号过滤: 在指纹聚合前丢弃不该进入诊断的事件 */
+    @Data
+    public static class Filter {
+        /**
+         * 抑制的异常类名(逗号分隔, endsWith 匹配, 简单名或全限定名均可)。
+         * 用于业务代码主动抛出的挡板/校验异常——它们是预期保护行为, 推送即误报。
+         */
+        private String suppressExceptions = "";
     }
 
     @Data
@@ -81,6 +163,22 @@ public class AutoFixProperties {
         private long fixedDelayMs = 1800000;
     }
 
+    /**
+     * 代码切片读取的 git 引用。
+     * 生产一般跑 master, 而本地工作副本常停在功能分支 —— 直读工作区文件会造成
+     * 行号漂移、方法体与线上不一致, 诊断结论不可信。固定按 ref 用 git 只读命令取文件内容,
+     * 既不干扰本地开发分支, 也天然支持多模块仓库(路径从 git 索引里拿, 不假设 src/main/java 在根)。
+     */
+    @Data
+    public static class Git {
+        /** 默认引用(分支名/tag/commit 均可); 留空则直读工作区文件 */
+        private String ref = "master";
+        /** 仓库名 -> 覆盖默认引用(某仓库主干不叫 master 时用) */
+        private Map<String, String> refs = new LinkedHashMap<>();
+        /** 本地缺该引用时是否回退读工作区文件(否则该类无代码切片) */
+        private boolean fallbackToWorktree = true;
+    }
+
     /** dgate 数据网关: 表元数据实查(索引/行数/体积), 用于 LLM 诊断前核对 */
     @Data
     public static class Dgate {
@@ -88,8 +186,15 @@ public class AutoFixProperties {
         /** dgate 可执行文件(PATH 或绝对路径) */
         private String executable = "dgate";
         private int timeoutSeconds = 30;
-        /** 默认库名(表→库推导, cloud 系 his_* 表多在 tcm_ms) */
+        /** 兜底库名(候选均不命中时用, cloud 系 his_* 表多在 tcm_ms) */
         private String defaultDatabase = "";
+        /**
+         * 服务(logstore) -> 候选库名(逗号分隔, 按序试到命中为止)。
+         * dgate 元数据无"全局表搜索", 必须知道表在哪个库才能查; 一个服务常跨多库。
+         */
+        private Map<String, String> serviceDatabases = new LinkedHashMap<>();
+        /** 表名/前缀通配(如 xlyy_order_*) -> 库名; 优先级高于 serviceDatabases, 用于跳库例外 */
+        private Map<String, String> tableDatabases = new LinkedHashMap<>();
         /** 库名 -> databaseUuid (元数据查询) */
         private Map<String, String> databaseUuids = new LinkedHashMap<>();
         /** 库名 -> dataSourceUuid (元数据同步触发) */

@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
@@ -21,8 +22,11 @@ import java.util.concurrent.TimeUnit;
  *   dgate meta table indexes --database-uuid <uuid> --table <table> → 索引清单
  *   dgate meta crawl <dataSourceUuid> --db <db> --table <db.table>  → 元数据同步(异步)
  *
+ * 元数据接口没有"全局表搜索", 查一张表必须先知道它在哪个库;
+ * 库由候选序自动定位(表级显式映射 > 服务级候选 > 兜底库), 按序试到命中为止。
+ *
  * 只读元数据查询; 任何失败均优雅降级(返回 empty, 不阻断诊断流程)。
- * 成功结果进程内缓存(表结构变更频率低)。
+ * 成功/未命中结果进程内缓存(表结构变更频率低)。
  */
 @Slf4j
 @Component
@@ -32,6 +36,8 @@ public class DgateMetaClient {
     private final ObjectMapper mapper = new ObjectMapper();
     /** tableName -> TableMeta, 进程内缓存 */
     private final Map<String, CodeContext.TableMeta> cache = new ConcurrentHashMap<>();
+    /** 查不到的表: 避免每轮对同一张表重复跑完整个候选库序列 */
+    private final Set<String> missCache = ConcurrentHashMap.newKeySet();
 
     public DgateMetaClient(AutoFixProperties props) {
         this.props = props;
@@ -42,40 +48,79 @@ public class DgateMetaClient {
     }
 
     /**
-     * 查一张表的元数据(索引/行数/体积/描述)。
+     * 查一张表的元数据(索引/行数/体积/描述), 库自动定位。
+     *
+     * @param tableName 表名
+     * @param logstore  服务名(用于 serviceDatabases 候选定位), 可为 null
      */
-    public Optional<CodeContext.TableMeta> tableMeta(String database, String tableName) {
-        if (!enabled()) {
-            return Optional.empty();
-        }
-        String db = (database == null || database.isBlank())
-                ? props.getDgate().getDefaultDatabase() : database;
-        String dbUuid = props.getDgate().getDatabaseUuids().get(db);
-        if (dbUuid == null) {
-            log.debug("[dgate] 库 {} 未配置 databaseUuid, 跳过元数据", db);
+    public Optional<CodeContext.TableMeta> tableMeta(String tableName, String logstore) {
+        if (!enabled() || tableName == null || tableName.isBlank()) {
             return Optional.empty();
         }
         CodeContext.TableMeta cached = cache.get(tableName);
         if (cached != null) {
             return Optional.of(cached);
         }
-        try {
-            CodeContext.TableMeta meta = queryTableMeta(db, dbUuid, tableName);
-            if (meta != null) {
-                cache.put(tableName, meta);
-                return Optional.of(meta);
-            }
-        } catch (Exception ex) {
-            log.warn("[dgate] 表 {} 元数据查询失败(降级跳过): {}", tableName, ex.getMessage());
+        if (missCache.contains(tableName)) {
+            return Optional.empty();
         }
+        for (String db : candidateDatabases(tableName, logstore)) {
+            String dbUuid = props.getDgate().getDatabaseUuids().get(db);
+            if (dbUuid == null) {
+                log.debug("[dgate] 库 {} 未配置 databaseUuid, 跳过", db);
+                continue;
+            }
+            try {
+                CodeContext.TableMeta meta = queryTableMeta(db, dbUuid, tableName);
+                if (meta != null) {
+                    meta.setDatabase(db);
+                    cache.put(tableName, meta);
+                    return Optional.of(meta);
+                }
+            } catch (Exception ex) {
+                log.warn("[dgate] 表 {} 在库 {} 元数据查询失败(试下一个候选库): {}", tableName, db, ex.getMessage());
+            }
+        }
+        log.info("[dgate] 表 {} 在候选库{}中均未命中, 本轮降级为无元数据诊断",
+                tableName, candidateDatabases(tableName, logstore));
+        missCache.add(tableName);
         return Optional.empty();
+    }
+
+    /** 候选库序: 表级显式映射(精确 > 前缀通配) > 服务级候选 > 兜底库 */
+    List<String> candidateDatabases(String tableName, String logstore) {
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, String> en : props.getDgate().getTableDatabases().entrySet()) {
+            String key = en.getKey() == null ? "" : en.getKey().trim();
+            boolean hit = key.endsWith("*")
+                    ? tableName.startsWith(key.substring(0, key.length() - 1))
+                    : key.equals(tableName);
+            if (hit) {
+                addDb(out, en.getValue());
+            }
+        }
+        String svc = logstore == null ? null : props.getDgate().getServiceDatabases().get(logstore);
+        if (svc != null) {
+            for (String db : svc.split(",")) {
+                addDb(out, db);
+            }
+        }
+        addDb(out, props.getDgate().getDefaultDatabase());
+        return out;
+    }
+
+    private static void addDb(List<String> out, String db) {
+        if (db != null && !db.isBlank() && !out.contains(db.trim())) {
+            out.add(db.trim());
+        }
     }
 
     private CodeContext.TableMeta queryTableMeta(String db, String dbUuid, String tableName) throws Exception {
         // 1. 表信息(行数/体积/描述); TABLE_NOT_FOUND 时先触发元数据同步再重试一次
         JsonNode tableNode = findTable(db, dbUuid, tableName);
         if (tableNode == null) {
-            log.info("[dgate] 表 {} 元数据未同步, 触发同步后重试", tableName);
+            // 未命中先试一次元数据同步; 未配 dataSourceUuid 的库会直接返回 false(候选序试下一个库)
+            log.debug("[dgate] 表 {} 在库 {} 未命中, 尝试同步元数据后重试", tableName, db);
             if (syncTableMeta(db, tableName)) {
                 tableNode = findTable(db, dbUuid, tableName);
             }
@@ -108,7 +153,7 @@ public class DgateMetaClient {
         }
         b.indexes(indexes);
         CodeContext.TableMeta meta = b.build();
-        log.info("[dgate] 表 {} 元数据就绪: {}行 {}MB 索引{}个", tableName,
+        log.info("[dgate] 表 {}.{} 元数据就绪: {}行 {}MB 索引{}个", db, tableName,
                 meta.getNumRows(), meta.getDataMb(), indexes.size());
         return meta;
     }

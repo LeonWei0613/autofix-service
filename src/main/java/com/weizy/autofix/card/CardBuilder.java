@@ -1,6 +1,8 @@
 package com.weizy.autofix.card;
 
+import com.weizy.autofix.common.AdminBase;
 import com.weizy.autofix.context.CodeContext;
+import com.weizy.autofix.context.CodeContextProvider;
 import com.weizy.autofix.llm.LlmDiagnosis;
 import com.weizy.autofix.signal.FingerprintAggregator;
 import com.weizy.autofix.signal.SlsErrorPuller;
@@ -13,26 +15,46 @@ import java.util.Optional;
 /**
  * 钉钉诊断卡片(markdown)构建。
  *
- * 钉钉 markdown 渲染约束(实测):
- * 1. 单个 \n 不换行, 行尾必须两空格;
- * 2. 不支持代码块/行内代码, 复制消息拿到的是渲染后文本;
- * 3. 有序列表被引用块打断后会错乱(2.变0.), 用手动序号;
- * 4. 正文成对 * 会被解析为斜体吞掉(count(*)变count()), 正文用全角＊;
- *    修复工单是复制粘贴用途, SQL 只给特征摘要, 全文走本地报告(保真)。
+ * 钉钉 markdown 的渲染约束(换行/转义/长度)统一走 {@link DingMarkdown},
+ * 汇总卡共用同一份 —— 那些约束违反后不报错、只是渲染错乱, 两处各写一份迟早会分叉。
  */
 @Component
 public class CardBuilder {
 
-    private static final int MAX_CARD_CHARS = 5500;
     /** 行尾两空格 = 钉钉换行 */
-    private static final String BR = "  \n";
+    private static final String BR = DingMarkdown.BR;
+    /** 卡片上最多列几张表: 再多也读不完, 全文在报告里 */
+    private static final int MAX_TABLES_ON_CARD = 20;
+
+    private final AdminBase adminBase;
+
+    public CardBuilder(AdminBase adminBase) {
+        this.adminBase = adminBase;
+    }
 
     public String build(String afNo, FingerprintAggregator.AggregatedError agg,
                         CodeContext ctx, Optional<LlmDiagnosis> diagnosis, String reportPath) {
+        return build(afNo, agg, ctx, diagnosis, reportPath, null);
+    }
+
+    /**
+     * @param statusLine 状态提示行(null/空则不显示)。
+     *                   回答"这是第几次提醒""是不是复发" —— 群里同一张卡片第三次出现时,
+     *                   一个显式的"第 3 次提醒"比一模一样的内容更能推动人去处理。
+     */
+    public String build(String afNo, FingerprintAggregator.AggregatedError agg,
+                        CodeContext ctx, Optional<LlmDiagnosis> diagnosis, String reportPath,
+                        String statusLine) {
         var e = agg.getLast();
         StringBuilder sb = new StringBuilder();
 
         sb.append("### AutoFix 诊断 #").append(afNo).append('\n');
+        if (statusLine != null && !statusLine.isBlank()) {
+            // 末尾必须空行(两个 \n), 不能用 BR:
+            // markdown 的 lazy continuation 会把引用块之后"不以 > 开头且非空行"的内容
+            // 当作引用的延续, 于是 **服务** 那一行会被吞进灰底引用框里, 和状态提示挤成一团。
+            sb.append("> ").append(escapeCard(statusLine)).append("\n\n");
+        }
         sb.append("**服务**: ").append(escapeCard(e.getLogstore()))
                 .append(" | **环境**: ").append(escapeCard(agg.envLabel())).append(BR);
         sb.append("**异常**: ").append(shortClassName(e.getExceptionType())).append(BR);
@@ -52,9 +74,12 @@ public class CardBuilder {
             sb.append(escapeCard(SlsErrorPuller.truncate(d.getRootCause(), 400))).append(BR);
         } else {
             sb.append(" (LLM 未产出, 纯证据卡, 请人工分析)").append('\n');
-            if (e.getExceptionMsg() != null) {
-                sb.append(escapeCard(SlsErrorPuller.truncate(e.getExceptionMsg(), 200))).append(BR);
-            }
+            String msg = e.getExceptionMsg();
+            // 线上 NPE 的 exceptionMsg 往往就是字面 "null"(logback 打成 NullPointerException: null),
+            // 原样印到卡片上既没信息量, 又会让人以为是这张卡自己渲染出了 bug
+            boolean useless = msg == null || msg.isBlank() || "null".equalsIgnoreCase(msg.trim());
+            sb.append(useless ? "(异常未携带有效消息, 请看下方堆栈与代码切片)"
+                    : escapeCard(SlsErrorPuller.truncate(msg, 200))).append(BR);
         }
 
         // 建议方案(手动序号, 避免钉钉有序列表被引用块打断后错乱)
@@ -77,13 +102,14 @@ public class CardBuilder {
 
         sb.append('\n').append("完整报告(SQL全文与代码切片): ")
                 .append(reportPath).append(BR);
-        sb.append("误报请群内回复: ").append(afNo).append(" 误报");
+        // 不能写"群内回复 误报": webhook 自定义机器人收不到群消息, 那样写等于让人做一件没有效果的事。
+        // 改成本机真能跑通的一条命令(服务在 localhost, 群里其他人 curl 不到, 这是当前部署形态的硬限制)
+        sb.append("标记状态(本机): curl -X POST '")
+                .append(adminBase.admin(afNo + "/status?to=RESOLVED")).append("'").append(BR);
+        sb.append("可选 to: FIXING(处理中) RESOLVED(已解决) IGNORED(误报) EXEMPTED(豁免不治理)");
 
         String card = sb.toString();
-        if (card.length() > MAX_CARD_CHARS) {
-            card = card.substring(0, MAX_CARD_CHARS) + "\n...(超长截断, 见完整报告)";
-        }
-        return card;
+        return DingMarkdown.fit(card);
     }
 
     /** 自包含修复工单: Qoder 会话无需额外上下文即可执行 */
@@ -94,6 +120,12 @@ public class CardBuilder {
         t.append("> 【修复工单 ").append(afNo).append("】").append(BR);
         t.append("> 仓库: ").append(ctx.getRepoName() != null ? ctx.getRepoName() : e.getLogstore())
                 .append(" (完整上下文见报告: ").append(reportPath).append(")").append(BR);
+        // 线上未必跑 master: 把实际对上的引用写进工单, 执行方先切到同一版本再改
+        if (ctx.getGitVersion() != null) {
+            t.append("> 线上代码版本: ").append(escapeCard(ctx.getGitVersion()))
+                    .append(ctx.isLineVerified() ? " (堆栈行号已对上)" : " (⚠行号未对上, 仅近似)")
+                    .append(BR);
+        }
         t.append("> 目标: ").append(e.location()).append(" (按方法名定位, 勿依赖行号)").append(BR);
         t.append("> 链路: ");
         if (agg.callChain().isEmpty()) {
@@ -118,18 +150,13 @@ public class CardBuilder {
         return t.toString();
     }
 
-    /** 提取 SQL 里的表名清单(卡片导航用, 不承载 SQL 全文) */
+    /**
+     * 提取 SQL 里的表名清单(卡片导航用, 不承载 SQL 全文)。
+     * 委托 CodeContextProvider.extractTables: 此处曾自带一份正则, 与上下文/豁免规则那份
+     * 大小写与数量上限都不一致, 会出现"卡片上列的表和豁免规则匹的表对不上"。
+     */
     static String sqlTables(String sql) {
-        List<String> tables = new ArrayList<>();
-        String lower = sql.toLowerCase();
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("(?:from|join)\\s+([a-z_][a-z0-9_]*)").matcher(lower);
-        while (m.find()) {
-            String tb = m.group(1);
-            if (!tables.contains(tb)) {
-                tables.add(tb);
-            }
-        }
+        List<String> tables = CodeContextProvider.extractTables(sql, MAX_TABLES_ON_CARD);
         return tables.isEmpty() ? "(见报告)" : String.join(", ", tables);
     }
 
@@ -152,11 +179,8 @@ public class CardBuilder {
         return p < 0 ? fqcn : fqcn.substring(p + 1);
     }
 
-    /** 卡片正文转义: [] 换中文括号, 成对 * 换全角＊(防斜体吞字); 工单/报告不走此方法(复制保真) */
+    /** 卡片正文转义(委托 DingMarkdown); 工单/报告不走此方法(复制保真) */
     static String escapeCard(String s) {
-        if (s == null || s.isEmpty()) {
-            return "";
-        }
-        return s.replace("[", "（").replace("]", "）").replace("*", "＊");
+        return DingMarkdown.escape(s);
     }
 }

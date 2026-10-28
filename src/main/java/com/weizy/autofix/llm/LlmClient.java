@@ -47,7 +47,11 @@ public class LlmClient {
     }
 
     /**
-     * 诊断一个聚合错误; 失败返回 empty(pipeline 降级为纯证据卡)。
+     * 诊断一个聚合错误; 网络/解析失败返回 empty(pipeline 降级为纯证据卡)。
+     *
+     * buildUserPrompt 故意放在 try 之外: 它抛异常属于程序错误(如上下文字段为 null),
+     * 不能让这类 bug 被当成"LLM 不可用"吞掉, 否则会推出一张看似正常、
+     * 实则缺了诊断的卡片。异常逃到 pipeline 会被计入 failed 并出现在 /run/now 的 failedItems 里。
      */
     public Optional<LlmDiagnosis> diagnose(FingerprintAggregator.AggregatedError agg, CodeContext ctx) {
         String key = props.getLlm().getApiKey();
@@ -65,7 +69,8 @@ public class LlmClient {
             }
             return Optional.of(d);
         } catch (Exception ex) {
-            log.error("LLM 调用失败: {}", ex.getMessage());
+            // 带栈: 只记 getMessage() 时 JSON 解析/超时类错误看不出是哪一步挂的
+            log.error("LLM 调用失败: {}", ex.getMessage(), ex);
             return Optional.empty();
         }
     }

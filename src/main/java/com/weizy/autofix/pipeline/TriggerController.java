@@ -8,6 +8,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.LocalDateTime;
@@ -16,7 +17,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * 本地调试接口: /health 状态检查, /run/now 手动触发一轮(不用等定时)。
+ * 本地调试接口: /health 状态检查, /run/now 手动触发一轮(不用等定时),
+ * /run/now?dryRun=true 试跑(不推钉钉/不写台账/不动游标)。
  */
 @RestController
 @RequestMapping
@@ -74,8 +76,13 @@ public class TriggerController {
         return m;
     }
 
+    /**
+     * 触发一轮全链路。
+     * dryRun=true 为试跑: 用回看窗口重拉、绕过降噪去重、不推钉钉、不写台账,
+     * 报告落 reports/dryrun/ 并在响应里回显路径。改完代码用它验证, 不会吵群。
+     */
     @PostMapping("/run/now")
-    public Map<String, Object> runNow() {
-        return pipeline.runOnce();
+    public Map<String, Object> runNow(@RequestParam(name = "dryRun", defaultValue = "false") boolean dryRun) {
+        return pipeline.runOnce(dryRun);
     }
 }

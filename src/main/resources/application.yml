@@ -16,15 +16,30 @@ autofix:
     access-key-secret: ${AUTOFIX_SLS_AK_SECRET:}
     project: prod-xiaolu-logback
     # 逗号分隔多个 logstore; 新服务接入=此处加一行 + repos 加映射
-    logstores: cloudonlineapi
-    # 短语精确匹配级别字段(级别无结构化字段, 带空格避免误匹配 error 字样)
-    query: "\" ERROR \" logId"
+    # 第一期范围(2026-10-20 定): cloud 系 + order-service + passport-service + data-service。
+    # 实测近 24h 真实 ERROR: order-service 6153 / passport-service 约30 / cloudonlineapi 1 / data-service 0。
+    # appserver(4451/24h)按决策不进第一期: 历史遗留问题多, 等模式跑通后再扩。
+    logstores: cloudonlineapi,order-service,passport-service,data-service
+    # passport-service: " ERROR " 短语命中 2979/24h 里 99% 是 WARN(login error 等业务提示),
+    #   靠 SlsErrorPuller.parse() 的级别二次校验挡掉, 实际入台账的只有个位数。
+    # data-service: 日志 pattern 与其它服务不同(无 [文件:行号] 段), 当前 parse() 解析不了;
+    #   且近 7 天 50 条命中全是 Dubbo WARN/INFO。保留配置以便将来格式统一后自动生效。
+    # 短语匹配级别(级别无结构化字段, 带空格降低误匹配)。
+    # 禁加 logId 等 AND 条件: 定时任务/MQ消费/Redis订阅/异步线程池的 ERROR 无 logId,
+    # 加了会整类漏报; 级别过滤由 SlsErrorPuller.parse() 二次校验。
+    query: "\" ERROR \""
     lookback-minutes: 480
 
   # ============ 环境过滤与脱敏 ============
   env:
-    # 只处理命中网段的错误(当前: 预发网段); 切生产=改成生产网段; 留空=不过滤
+    # 只处理命中网段的错误; 留空=不过滤。
+    # 实测 prod-xiaolu-logback 下应用机器全部在 172.16.1.*
+    # (已见 172.16.1.2/.237/.238/.243/.244/.249), 此过滤等价于全量放行,
+    # 网段本身区分不了生产/预发。
     ip-filters: "172.16.1.*"
+    # 环境标签(展示用): 卡片/报告/台账统一显示为 "标签(机器IP)"。
+    # 依据: project=prod-xiaolu-logback, 且日志里是实时真实订单/支付/业务定时任务。
+    label: "生产"
 
   mask:
     enabled: true
@@ -34,6 +49,33 @@ autofix:
     cloudonlineapi: /Users/weizy/IdeaProjects/cloudonlineapi
     cloudframeworkapi: /Users/weizy/IdeaProjects/cloudframeworkapi
     cloudmanageapi: /Users/weizy/IdeaProjects/cloudmanageapi
+    order-service: /Users/weizy/IdeaProjects/order_service
+    # logstore 名带连字符、目录带下划线; key 必须与 logstore 名一致(按 logstore 名反查 repos)
+    passport-service: /Users/weizy/IdeaProjects/passport_service
+    data-service: /Users/weizy/IdeaProjects/data-service
+    # appserver logstore 对应仓库(artifactId=app_server, logback 输出 logs/appserver*.log)。
+    # 源码根是 legacy 的 src/com/... 而非 src/main/java; 路径取自 git ls-tree, 该布局可正常定位。
+    # appserver: /Users/weizy/IdeaProjects/xiaoluyy_server
+
+  # ============ 代码切片读取的 git 引用 ============
+  git:
+    # 本地工作副本常停在功能分支, 直读工作区文件会行号漂移、方法体与线上不一致。
+    # 改为按引用执行 git 只读命令(ls-tree/show/log)取内容: 不切分支、不 pull、不干扰本地开发;
+    # 路径来自 git 索引, 多模块仓库(如 order_service/order-service/src/main/java/...)同样能定位。
+    #
+    # 重要: 线上未必跑 master。实测 order-service 生产日志的 PingppCoreServiceImpl:928/917
+    # 只在功能分支/release 分支上对得上, origin/master 里那两行是另一个方法(已漂 26 行)。
+    # 因此 ref 只作为候选首位, 程序会自动追加最新 3 个 origin/release/* 作为候选,
+    # 再用"堆栈行号是否落在方法体区间"逐个验证, 挑出与线上真正一致的那个。
+    # 对不上时报告/卡片/prompt 会显式标注"行号未对上", 不静默给出错误上下文。
+    # 用 origin/master 而非 master: cloudonlineapi/cloudmanageapi 本地没建 master 分支。
+    # 注意: 不做自动 fetch(避开网络/凭证阻塞), 新鲜度以报告里的 commit 日期为准。
+    ref: origin/master
+    # 某仓库主干不叫 master 时单独覆盖(可逗号分隔多个候选, 同样走行号验证):
+    # refs:
+    #   some-repo: origin/main
+    # 本地缺该引用(未 fetch)时回退读工作区文件, 否则该类无代码切片
+    fallback-to-worktree: true
 
   # ============ LLM 诊断(百炼 OpenAI 兼容) ============
   llm:
@@ -54,18 +96,71 @@ autofix:
 
   # ============ 降噪 ============
   dedup:
-    # 同一指纹重复出现: 只更新计数不重推, 超过该间隔小时数才允许再次推送
+    # 兜底间隔(小时): 仅在 remind-backoff-hours 为空或全部写坏时生效
     re-push-hours: 24
+    # 提醒退避序列(小时): 第 N 次提醒后隔 backoff[N-1] 小时才允许再提醒, 序列用尽后固定用最后一个值。
+    # 为什么要退避而不是固定 24h: 未修的问题每 24h 刷一张一模一样的卡片, 一周 7 张,
+    # 结果是把这个群训练成没人看的东西; 越推越疏 + 卡片上显式标"第 N 次提醒"反而更能推动人去修。
+    remind-backoff-hours: "24,72,168"
 
-  # ============ dgate 数据网关(表元数据实查, 可选) ============
-  dgate:
-    enabled: false
-    executable: dgate
-    timeout-seconds: 30
-    # 表元数据所在库(默认推导, cloud 系 his_* 表多在 tcm_ms)
-    default-database: tcm_ms
-    database-uuids: {}
-    data-source-uuids: {}
+  # ============ 信号过滤 ============
+  filter:
+    # 业务代码主动抛出的挡板/校验异常: 属预期保护行为, **根本不算错误**,
+    # 在聚合前就丢弃(不计数、不进台账)。endsWith 匹配, 逗号分隔, 简单名或全限定名均可。
+    # 与下面的 exempt.rules 区别: 那里是"确实是错误但不治理", 会保留命中计数与原因。
+    suppress-exceptions: "YeePayRefundQuotaExceedException"
+
+  # ============ 豁免(确有问题, 但业务上不治理) ============
+  exempt:
+    enabled: true
+    # 单轮豁免命中占总事件比例超过该值 -> WARN 日志 + 日报高亮。
+    # 这道闸是防止豁免变成黑洞: 规则写宽了会悄悄吞掉真 bug, 而台账上一切正常、群里一片安静。
+    alert-ratio-percent: 50
+    # 声明式规则(随工程进版本库, 团队共识可 review)。运行时通过
+    # POST /admin/exemptions 加的规则存 SQLite(source=MANUAL), 两处合并生效;
+    # 运行时停用过的配置规则, 重启不会被重新启用。
+    #
+    # scope 五种粒度(详见 ExemptScope):
+    #   FINGERPRINT   指纹全等。最精确, 但异常类型或方法名一改就失效
+    #   EXCEPTION     异常类名 endsWith
+    #   LOCATION      类全名#方法 或 类简名#方法, 支持 * 通配。**跨行号、跨发版稳定, 首选**
+    #   SQL_TABLE     SQL 涉及的表名, 支持 * 通配。历史表不能改结构时用
+    #   MESSAGE_REGEX 对 异常消息+首行消息 做正则 find。唯一键名这类稳定特征适用
+    #
+    # 注意 LOCATION 匹配的是**调用链上全部业务帧**, 不只是抛出点:
+    # 好处是抛出点移动了规则照样生效, 坏处是 `*Controller#create*` 这种宽规则会把
+    # 经过该入口的所有异常都吞掉(包括新代码里的真 bug)。写规则时尽量用完整类名。
+    #
+    # reason 建议每条都写: 半年后没人记得为什么加, 就无法判断这条规则还该不该留着。
+    rules: []
+    # 示例(历史功能不可动):
+    # rules:
+    #   - scope: LOCATION
+    #     pattern: "com.xiaoluyy.presc.service.impl.OldPrescServiceImpl#createPresc"
+    #     reason: "2019 版开方主链路, 已与 HIS 对接固化, 改造风险大于收益(VSJX-1234 决议不治理)"
+    #   - scope: SQL_TABLE
+    #     pattern: "t_legacy_herb_price"
+    #     reason: "历史价格表结构不可改, 唯一键冲突由业务侧接受"
+
+  # ============ 解决状态自动推进 ============
+  status:
+    auto-detect-enabled: true
+    # 连续多少小时未复现 -> SILENT(待确认已解决, 进日报等人点头)。
+    # 必须设得比低频错误的出现周期长: 一个"每天凌晨跑批才报一次"的错误若用 24h,
+    # 会在 OPEN 与 SILENT 之间反复横跳。
+    silence-hours: 72
+    # SILENT 满多少天 -> RESOLVED(自动转正)。转正后若又复现, 按"复发"立即重推。
+    auto-resolve-days: 7
+
+  # ============ 每日汇总卡片 ============
+  digest:
+    enabled: true
+    cron: "0 0 9 * * ?"
+    # 无任何未关闭项时是否仍发。建议 true: 日报准时出现本身就是拉取/推送链路还活着的证据,
+    # 而"降噪机制彻底失效"的表现恰恰是什么消息都没有。
+    send-when-empty: true
+    # 长期未修 / 豁免规则 各列前几条
+    top-stale: 3
 
   # ============ 调度 ============
   schedule:
@@ -75,3 +170,11 @@ autofix:
 logging:
   level:
     com.weizy.autofix: INFO
+  # 文件日志必须开: IDEA 启动时日志只在 Console, 事后无法排查 failed/异常堆栈
+  file:
+    name: ${user.home}/.autofix/logs/autofix.log
+  logback:
+    rollingpolicy:
+      file-name-pattern: ${user.home}/.autofix/logs/autofix-%d{yyyy-MM-dd}.%i.log
+      max-file-size: 20MB
+      max-history: 7

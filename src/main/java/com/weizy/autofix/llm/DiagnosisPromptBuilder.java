@@ -5,6 +5,8 @@ import com.weizy.autofix.signal.FingerprintAggregator;
 import com.weizy.autofix.signal.SlsErrorPuller;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
+
 /**
  * 诊断 prompt 构造: 错误证据 + 本地代码切片 + SQL + 堆栈链 -> 结构化输入。
  */
@@ -71,10 +73,15 @@ public class DiagnosisPromptBuilder {
             sb.append("\n## 出错 SQL(日志原文提取)\n").append(ctx.getSqlText()).append('\n');
         }
 
-        if (!ctx.getTableMetas().isEmpty()) {
+        List<CodeContext.TableMeta> metas = nullSafe(ctx.getTableMetas());
+        if (!metas.isEmpty()) {
             sb.append("\n## 表元数据(dgate 实查, 权威——索引建议必须以此清单核对)\n");
-            for (CodeContext.TableMeta t : ctx.getTableMetas()) {
-                sb.append("### ").append(t.getTableName());
+            for (CodeContext.TableMeta t : metas) {
+                sb.append("### ");
+                if (t.getDatabase() != null && !t.getDatabase().isBlank()) {
+                    sb.append(t.getDatabase()).append('.');
+                }
+                sb.append(t.getTableName());
                 if (t.getDescription() != null && !t.getDescription().isBlank()) {
                     sb.append("(").append(t.getDescription()).append(")");
                 }
@@ -86,8 +93,9 @@ public class DiagnosisPromptBuilder {
                     sb.append("数据").append(t.getDataMb()).append("MB");
                 }
                 sb.append('\n');
-                sb.append("现有索引 ").append(t.getIndexes().size()).append("个:\n");
-                for (String idx : t.getIndexes()) {
+                List<String> indexes = nullSafe(t.getIndexes());
+                sb.append("现有索引 ").append(indexes.size()).append("个:\n");
+                for (String idx : indexes) {
                     sb.append("- ").append(idx).append('\n');
                 }
             }
@@ -95,16 +103,20 @@ public class DiagnosisPromptBuilder {
 
         sb.append("\n## 代码上下文(来自本地仓库真实代码切片");
         if (ctx.getGitVersion() != null) {
-            sb.append(", HEAD: ").append(ctx.getGitVersion()).append(", 注意行号可能漂移");
+            sb.append(", 代码版本: ").append(ctx.getGitVersion());
+            sb.append(ctx.isLineVerified()
+                    ? ", 堆栈行号已与该版本对上"
+                    : ", ⚠ 堆栈行号未对上——代码版本可能与线上不一致, 按方法名与语义定位, 结论里不要引用具体行号");
         }
         sb.append(")\n");
         if (ctx.getRepoName() != null) {
             sb.append("仓库: ").append(ctx.getRepoName()).append('\n');
         }
-        if (ctx.getSlices().isEmpty()) {
+        List<CodeContext.CodeSlice> slices = nullSafe(ctx.getSlices());
+        if (slices.isEmpty()) {
             sb.append("(未提取到代码切片, 仅基于日志证据分析)\n");
         } else {
-            for (CodeContext.CodeSlice s : ctx.getSlices()) {
+            for (CodeContext.CodeSlice s : slices) {
                 sb.append("\n### ").append(s.getClassName()).append('#')
                         .append(s.getMethodName())
                         .append(" (").append(s.getFile()).append(" 从第 ").append(s.getStartLine()).append(" 行起)\n");
@@ -114,5 +126,10 @@ public class DiagnosisPromptBuilder {
 
         sb.append("\n请按 system 要求输出 JSON。");
         return sb.toString();
+    }
+
+    /** 上游 builder 未显式 set 时集合可能为 null, 统一兜底为空集合(不允许 NPE 中断诊断) */
+    private static <T> List<T> nullSafe(List<T> list) {
+        return list == null ? List.of() : list;
     }
 }
