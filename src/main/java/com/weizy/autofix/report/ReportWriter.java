@@ -50,13 +50,36 @@ public class ReportWriter {
         try {
             Files.createDirectories(dir);
             Path file = dir.resolve(afNo + ".md");
-            Files.writeString(file, buildReport(afNo, agg, ctx, diagnosis, cardText), StandardCharsets.UTF_8);
+            String content = buildReport(afNo, agg, ctx, diagnosis, cardText);
+            Files.writeString(file, content, StandardCharsets.UTF_8);
             log.info("报告已落盘: {}", file);
+            // 双写只在真实工单发生: 试跑报告落进被治理仓库会污染别人的 git status
+            if (!dryRun && props.getReport().isRepoCopyEnabled()
+                    && ctx.getRepoPath() != null && !ctx.getRepoPath().isBlank()) {
+                writeRepoCopy(afNo, Path.of(ctx.getRepoPath()), content);
+            }
             return file;
         } catch (Exception ex) {
             // 写报告失败不能拖垮整条流水线(卡片已推送/台账还需记录), 只记错不抛
             log.error("报告写入失败 {}: {}", afNo, ex.getMessage(), ex);
             return dir.resolve(afNo + ".md");
+        }
+    }
+
+    /**
+     * 双写一份到被治理工程 {repo}/.autofix/AF-xxx_修复报告.md: 一线开发在
+     * 自己仓库里就能 grep 到历史诊断与四要素, 不用知道 ~/.autofix 在哪。
+     * 失败只 WARN 不阻断(仓库目录只读权限/被删除都不该影响主报告)。
+     */
+    public void writeRepoCopy(String afNo, Path repoRoot, String content) {
+        try {
+            Path dir = repoRoot.resolve(".autofix");
+            Files.createDirectories(dir);
+            Path file = dir.resolve(afNo + "_修复报告.md");
+            Files.writeString(file, content, StandardCharsets.UTF_8);
+            log.info("报告已双写至工程内: {}", file);
+        } catch (Exception ex) {
+            log.warn("工程内报告双写失败 {} (不阻断): {}", afNo, ex.getMessage());
         }
     }
 
@@ -134,8 +157,13 @@ public class ReportWriter {
         sb.append("\n## LLM 诊断\n\n");
         if (diagnosis.isPresent()) {
             LlmDiagnosis d = diagnosis.get();
-            sb.append("- 置信度: ").append(d.confidenceLabel()).append('\n');
-            sb.append("- 根因: ").append(d.getRootCause()).append("\n\n");
+            sb.append("- 置信度: ").append(d.confidenceLabel())
+                    .append(" (补丁资格: ").append(d.patchReady() ? "具备" : "不具备(低置信度只出诊断)")
+                    .append(")\n");
+            sb.append("- 根因: ").append(orDash(d.getRootCause())).append('\n');
+            sb.append("- 影响范围: ").append(orDash(d.getImpactScope())).append('\n');
+            sb.append("- 修复定义: ").append(orDash(d.getFixDefinition())).append('\n');
+            sb.append("- 防扩散: ").append(orDash(d.getAntiRegression())).append("\n\n");
             sb.append("### 建议方案\n\n");
             int i = 1;
             for (LlmDiagnosis.Suggestion s : d.getSuggestions()) {
@@ -143,6 +171,10 @@ public class ReportWriter {
                 if (s.getPatch() != null && !s.getPatch().isBlank()) {
                     sb.append("```\n").append(s.getPatch()).append("\n```\n\n");
                 }
+            }
+            if (d.getPatch() != null && !d.getPatch().isBlank()) {
+                sb.append("\n### 首选补丁建议(未验证, 不落盘; V2.2 起 PatchGenerator 消费)\n\n")
+                        .append("```\n").append(d.getPatch()).append("\n```\n");
             }
         } else {
             sb.append("(LLM 未产出诊断)\n");
@@ -155,5 +187,10 @@ public class ReportWriter {
     /** 上游 builder 未显式 set 时集合可能为 null, 统一兜底 */
     private static <T> List<T> nullSafe(List<T> list) {
         return list == null ? List.of() : list;
+    }
+
+    /** 四要素字段缺失时的占位(验收要求全字段可见, 缺失也要显式呈现而不是悄悄少一行) */
+    private static String orDash(String s) {
+        return s == null || s.isBlank() ? "(未产出)" : s;
     }
 }

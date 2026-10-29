@@ -28,6 +28,8 @@ public class AutoFixProperties {
     private Status status = new Status();
     private Digest digest = new Digest();
     private Exempt exempt = new Exempt();
+    private Pattern pattern = new Pattern();
+    private Report report = new Report();
 
     /** logstore -> 本地仓库路径, 代码上下文源(只读) */
     private Map<String, String> repos = new LinkedHashMap<>();
@@ -199,6 +201,28 @@ public class AutoFixProperties {
         private Map<String, String> databaseUuids = new LinkedHashMap<>();
         /** 库名 -> dataSourceUuid (元数据同步触发) */
         private Map<String, String> dataSourceUuids = new LinkedHashMap<>();
+    }
+
+    /**
+     * 模式库(V2.1): 已知问题的根因/修复模板。
+     * 声明态 markdown 文件随版本库(人/agent 可直接读写、git 可 review);
+     * 成熟度(案例数/回滚率)是运行时数据, V2.2 落 pattern_case 表, 不在文件里存。
+     */
+    @Data
+    public static class Pattern {
+        private boolean enabled = true;
+        /** 模式库目录(相对工作目录或绝对路径); 文件格式见 patterns/ 内示例 */
+        private String location = "patterns";
+    }
+
+    /** 报告产出 */
+    @Data
+    public static class Report {
+        /**
+         * 完整诊断报告双写至被治理工程 {repo}/.autofix/AF-xxx_修复报告.md,
+         * 让一线开发在自己仓库里就能 grep 到历史诊断; dryRun 不双写。
+         */
+        private boolean repoCopyEnabled = true;
     }
 
     public boolean ready() {

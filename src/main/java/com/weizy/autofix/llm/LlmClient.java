@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.context.CodeContext;
+import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.signal.FingerprintAggregator;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -52,14 +53,17 @@ public class LlmClient {
      * buildUserPrompt 故意放在 try 之外: 它抛异常属于程序错误(如上下文字段为 null),
      * 不能让这类 bug 被当成"LLM 不可用"吞掉, 否则会推出一张看似正常、
      * 实则缺了诊断的卡片。异常逃到 pipeline 会被计入 failed 并出现在 /run/now 的 failedItems 里。
+     *
+     * @param pattern 模式库命中结果(可空); 命中时历史结论注入 prompt 供 LLM 验证
      */
-    public Optional<LlmDiagnosis> diagnose(FingerprintAggregator.AggregatedError agg, CodeContext ctx) {
+    public Optional<LlmDiagnosis> diagnose(FingerprintAggregator.AggregatedError agg, CodeContext ctx,
+                                           Optional<Pattern> pattern) {
         String key = props.getLlm().getApiKey();
         if (key == null || key.isBlank()) {
             log.warn("LLM key 未配置, 跳过诊断");
             return Optional.empty();
         }
-        String userPrompt = promptBuilder.buildUserPrompt(agg, ctx);
+        String userPrompt = promptBuilder.buildUserPrompt(agg, ctx, pattern);
         try {
             String content = chat(userPrompt);
             LlmDiagnosis d = parseJson(content);

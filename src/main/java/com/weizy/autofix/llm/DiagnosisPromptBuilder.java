@@ -1,11 +1,13 @@
 package com.weizy.autofix.llm;
 
 import com.weizy.autofix.context.CodeContext;
+import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.signal.FingerprintAggregator;
 import com.weizy.autofix.signal.SlsErrorPuller;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * 诊断 prompt 构造: 错误证据 + 本地代码切片 + SQL + 堆栈链 -> 结构化输入。
@@ -21,15 +23,23 @@ public class DiagnosisPromptBuilder {
 
             输出要求(严格遵守):
             1. 只输出一个 JSON 对象, 不要输出任何其他文字、不要 markdown 围栏。
-            2. JSON 字段:
+            2. JSON 字段(四要素 + patch 为 V2 闭环的固定契约, 字段名逐字对齐):
                - "root_cause": string, 根因分析(中文, 150字内, 引用关键类/方法/SQL特征即可,
                  禁止复述SQL全文或完整堆栈——卡片渲染会截断且易被渲染层破坏)
+               - "impact_scope": string, 影响范围: 哪些功能/接口/表/数据流受此问题影响,
+                 以及不修的后果(中文, 80字内)
+               - "fix_definition": string, 修复定义: 改成什么样、分几步、每步动什么
+                 (中文, 120字内, 要能直接指导改码)
+               - "anti_regression": string, 防扩散策略: 怎么验证修复不引入新问题、
+                 同类隐患还有哪些潜在点位(中文, 80字内)
                - "confidence": "high"|"medium"|"low" (依据证据充分度自评)
                - "summary": string, 一句话结论(30字内)
+               - "patch": string, 首选修复的完整建议文本(代码片段/DDL, 可为空字符串);
+                 patch 仅为建议, 不是已验证产物
                - "suggestions": 数组, 每项:
                  { "type": "SQL"|"CODE"|"CONFIG"|"OTHER",
                    "description": string, 中文, 修复思路与影响面说明,
-                   "patch": string, 建议代码/DDL/SQL文本(可为空字符串); patch 仅为建议, 不是已验证产物 }
+                   "patch": string, 建议代码/DDL/SQL文本(可为空字符串) }
             3. 约束: 不得建议直接修改生产数据; 涉及资金/处方/用户凭证的场景必须标注需人工评审;
                patch 中不得包含写库 DML; 若证据不足以定位根因, confidence 给 low 并说明缺什么证据。
             4. 索引建议规范: 若输入包含"表元数据(dgate 实查, 权威)"块, 索引建议**必须先与真实索引清单核对**:
@@ -38,9 +48,13 @@ public class DiagnosisPromptBuilder {
                一律标注"候选方案, 须 EXPLAIN 验证后执行"。无元数据块时保守给方向不给具体 DDL。
             5. 配置建议规范: 只允许建议代码上下文中实际出现的技术栈组件的配置
                (如项目用 Druid 就不得给 Hikari 配置), 不确定组件时改为"需先核实连接池类型"。
+            6. 历史模式参考规范: 输入包含"历史模式参考"块时, 优先**验证**其中的历史根因假设——
+               证据支持则按它收敛结论并照实引用; 证据与之冲突必须以本次证据为准,
+               并在 root_cause 末尾注明"与历史模式结论不符及差异点"。禁止不经证据比对直接照抄模板。
             """;
 
-    public String buildUserPrompt(FingerprintAggregator.AggregatedError agg, CodeContext ctx) {
+    public String buildUserPrompt(FingerprintAggregator.AggregatedError agg, CodeContext ctx,
+                                  Optional<Pattern> pattern) {
         StringBuilder sb = new StringBuilder();
         var e = agg.getLast();
 
@@ -68,6 +82,21 @@ public class DiagnosisPromptBuilder {
         } else {
             agg.callChain().forEach(f -> sb.append("- ").append(f).append('\n'));
         }
+
+        // 模式命中注入: 历史结论供验证(不供照抄), 能把"从零推理"收敛为"验证已知假设",
+        // 这是模式库唯一的消费点——没命中就没有这个块, prompt 结构完全不变
+        pattern.ifPresent(p -> {
+            sb.append("\n## 历史模式参考(模式库注入)\n");
+            sb.append("- 模式: ").append(p.title()).append(" · ").append(p.label())
+                    .append(" · 风险档 ").append(p.risk()).append('\n');
+            if (!p.rootCauseTpl().isBlank()) {
+                sb.append("- 历史根因假设: ").append(p.rootCauseTpl()).append('\n');
+            }
+            if (!p.fixTpl().isBlank()) {
+                sb.append("- 历史修复思路: ").append(p.fixTpl()).append('\n');
+            }
+            sb.append("- 用法: 供验证参考, 证据冲突时以本次证据为准(system 第 6 条)\n");
+        });
 
         if (ctx.getSqlText() != null && !ctx.getSqlText().isBlank()) {
             sb.append("\n## 出错 SQL(日志原文提取)\n").append(ctx.getSqlText()).append('\n');

@@ -8,6 +8,7 @@ import com.weizy.autofix.context.CodeContext;
 import com.weizy.autofix.context.CodeContextProvider;
 import com.weizy.autofix.exempt.ExemptionStore;
 import com.weizy.autofix.ledger.FixRecordStore;
+import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.ledger.ResolveStatus;
 import com.weizy.autofix.llm.LlmClient;
 import com.weizy.autofix.llm.LlmDiagnosis;
@@ -54,6 +55,7 @@ public class AutoFixPipeline {
     private final ReportWriter reportWriter;
     private final FixRecordStore ledger;
     private final ExemptionStore exemptions;
+    private final PatternMatcher patternMatcher;
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -93,6 +95,7 @@ public class AutoFixPipeline {
             int failed = 0;
             int exempted = 0;
             int exemptedEvents = 0;
+            int patternMatched = 0;
             // 规则 -> 命中事件数: 汇总卡与 /run/now 靠它回答"哪条豁免规则吞得最多"
             Map<String, Integer> exemptByRule = new LinkedHashMap<>();
             List<String> failedItems = new ArrayList<>();
@@ -100,6 +103,9 @@ public class AutoFixPipeline {
             for (FingerprintAggregator.AggregatedError agg : aggs) {
                 try {
                     Result r = processOne(agg, dryRun);
+                    if (r.patternKey() != null) {
+                        patternMatched++;
+                    }
                     switch (r.outcome()) {
                         case PUSHED -> pushed++;
                         case DEDUPED -> deduped++;
@@ -135,6 +141,9 @@ public class AutoFixPipeline {
             summary.put("deduped", deduped);
             summary.put("exempted", exempted);
             summary.put("failed", failed);
+            if (patternMatched > 0) {
+                summary.put("patternMatched", patternMatched);
+            }
             if (exemptedEvents > 0) {
                 summary.put("exemptedEvents", exemptedEvents);
                 summary.put("exemptByRule", exemptByRule);
@@ -163,9 +172,10 @@ public class AutoFixPipeline {
      * 单条处理结果。用 record 而不是把字段挂在 enum 上:
      * enum 常量是单例, 往它身上写字段会让多条结果互相覆盖(只剩最后一条)。
      *
-     * @param note EXEMPTED 时是命中的规则标识, 其余情况是决策原因(仅供日志与摘要)
+     * @param note      EXEMPTED 时是命中的规则标识, 其余情况是决策原因(仅供日志与摘要)
+     * @param patternKey 命中的模式 key(未命中为 null)——本轮模式命中统计的数据源
      */
-    record Result(Outcome outcome, String reportPath, String note) {
+    record Result(Outcome outcome, String reportPath, String note, String patternKey) {
     }
 
     enum Outcome {PUSHED, DEDUPED, EXEMPTED, DRY_RUN}
@@ -192,7 +202,7 @@ public class AutoFixPipeline {
             }
             log.info("[{}] 豁免{}: {} 本轮 {} 次, 原因={}", agg.getFingerprint(),
                     dryRun ? "(试跑不计数)" : "", rule.label(), agg.getCount(), rule.reason());
-            return new Result(Outcome.EXEMPTED, null, rule.label());
+            return new Result(Outcome.EXEMPTED, null, rule.label(), null);
         }
 
         // ② 状态感知退避。试跑绕开: 否则验证时历史指纹全被挡下, 什么都看不到
@@ -206,12 +216,18 @@ public class AutoFixPipeline {
                 }
             }
             log.info("[{}] 不推送({}), 仅累计 {} 次", agg.getFingerprint(), d.reason(), agg.getCount());
-            return new Result(Outcome.DEDUPED, null, d.reason());
+            return new Result(Outcome.DEDUPED, null, d.reason(), null);
         }
 
         String afNo = dryRun ? reportWriter.nextDryRunNo() : nextFreeAfNo();
         CodeContext ctx = contextProvider.build(agg);
-        Optional<LlmDiagnosis> diagnosis = llmClient.diagnose(agg, ctx);
+        // 模式匹配在上下文之后、LLM 之前: Map O(1) 查询零成本, 命中时历史结论
+        // 注入 prompt 把"从零推理"收敛为"验证已知假设"(豁免/退避拦下的不会走到这, 不计入分母)
+        Optional<Pattern> pattern = patternMatcher.match(agg);
+        pattern.ifPresent(p -> log.info("[{}] 命中模式: {} · {} · 风险档 {}",
+                agg.getFingerprint(), p.title(), p.label(), p.risk()));
+        String patternKey = pattern.map(Pattern::key).orElse(null);
+        Optional<LlmDiagnosis> diagnosis = llmClient.diagnose(agg, ctx, pattern);
         // 工单与卡片引用的真实落盘路径(与 ReportWriter 写入位置一致)
         String reportPath = reportWriter.reportDir(dryRun).resolve(afNo + ".md").toString();
 
@@ -223,7 +239,7 @@ public class AutoFixPipeline {
             // 卡片仍构造但不发: 构造本身也是要验证的一环(模板/转义/长度截断)
             log.info("[dry-run][{}] 完成: 诊断={} 报告={}", afNo,
                     diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", reportPath);
-            return new Result(Outcome.DRY_RUN, reportPath, d.reason());
+            return new Result(Outcome.DRY_RUN, reportPath, d.reason(), patternKey);
         }
         boolean sent = cardSender.send(card);
         long nowSec = System.currentTimeMillis() / 1000;
@@ -231,7 +247,7 @@ public class AutoFixPipeline {
                 d.status(), d.pushCount(), nextRemindAt(d.pushCount(), nowSec));
         log.info("[{}] 完成: 第{}次提醒({}) 状态={} 诊断={} 推送={}", afNo, d.pushCount(), d.reason(),
                 d.status(), diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", sent);
-        return new Result(Outcome.PUSHED, reportPath, d.reason());
+        return new Result(Outcome.PUSHED, reportPath, d.reason(), patternKey);
     }
 
     /**

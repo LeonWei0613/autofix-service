@@ -8,6 +8,7 @@ import com.weizy.autofix.exempt.ExemptionStore;
 import com.weizy.autofix.ledger.FixRecordStore;
 import com.weizy.autofix.ledger.FixRecordStore.FixRecord;
 import com.weizy.autofix.ledger.FixRecordStore.Stats;
+import com.weizy.autofix.ledger.PatternLibrary;
 import com.weizy.autofix.ledger.ResolveStatus;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -49,6 +50,7 @@ public class DigestService {
     private final ExemptionStore exemptions;
     private final DingTalkCardSender cardSender;
     private final AdminBase adminBase;
+    private final PatternLibrary patternLibrary;
 
     @Scheduled(cron = "${autofix.digest.cron:0 0 9 * * ?}")
     public void scheduled() {
@@ -126,6 +128,7 @@ public class DigestService {
         section(sb, "⏳ 待确认已解决(自动探测, 需人工点头)", byStatus(snapshot, ResolveStatus.SILENT), -1);
         section(sb, "🔧 处理中", byStatus(snapshot, ResolveStatus.FIXING), -1);
         exemptSection(sb, stats, top);
+        patternSection(sb);
 
         sb.append('\n').append("标记: curl -X POST '")
                 .append(adminBase.admin("{工单号}/status?to=RESOLVED")).append("'").append(BR);
@@ -217,6 +220,53 @@ public class DigestService {
             sb.append("> 占全部命中 ").append(percent).append("%(告警阈值 ").append(threshold).append("%)")
                     .append(BR);
         }
+    }
+
+    /**
+     * 模式库分节: 让「模式库有没有在起作用」变成日报可见的信号。
+     *
+     * 命中计数是内存态(自本次启动起计, 重启清零)——跨重启的成熟度统计
+     * 是 pattern_case 表(V2.2)的职责, 两个口径不混用, 这里如实标注。
+     * 启用模式但零命中也出节: 和豁免节同理, 加完种子模式的人需要
+     * 从日报确认它被加载且口径能对上, 而不是去翻启动日志。
+     */
+    private void patternSection(StringBuilder sb) {
+        if (!patternLibrary.enabled()) {
+            return;
+        }
+        PatternLibrary.PatternStats st = patternLibrary.stats(props.getDigest().getTopStale());
+        if (st.active() == 0 && st.retired() == 0 && st.lookups() == 0) {
+            return;
+        }
+        sb.append('\n').append("#### 📚 模式库(已知问题, 命中注入诊断)");
+        sb.append(" 启用 ").append(st.active()).append(" 条");
+        if (st.retired() > 0) {
+            sb.append("(另退役 ").append(st.retired()).append(" 条)");
+        }
+        if (st.lookups() > 0) {
+            sb.append(" · 本次启动以来处理 ").append(st.lookups())
+                    .append(" 个指纹, 命中 ").append(st.matches())
+                    .append("(").append(st.matchPercent()).append("%)");
+        }
+        sb.append('\n');
+        for (PatternLibrary.PatternStats.Hit h : st.topHits()) {
+            sb.append("> ").append(DingMarkdown.escape(h.problemType())).append(" · ")
+                    .append(h.count()).append("次 · ")
+                    .append(DingMarkdown.escape(simpleAnchor(h.key()))).append(BR);
+        }
+        if (st.lookups() > 0) {
+            sb.append("> 计数为内存态(重启清零); 成熟度持久化在 V2.2 pattern_case 落地").append(BR);
+        }
+    }
+
+    /** pattern_key 的锚点段压缩成简名(日报一行装得下): 异常#包..类#方法 -> 类#方法 */
+    private String simpleAnchor(String patternKey) {
+        int first = patternKey.indexOf('#');
+        if (first < 0) {
+            return patternKey;
+        }
+        String anchor = patternKey.substring(first + 1);
+        return anchor.substring(anchor.lastIndexOf('.') + 1);
     }
 
     private List<FixRecord> byStatus(List<FixRecord> snapshot, ResolveStatus st) {

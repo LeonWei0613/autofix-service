@@ -162,6 +162,22 @@ autofix:
     # 长期未修 / 豁免规则 各列前几条
     top-stale: 3
 
+  # ============ 模式库(V2.1, 已知问题根因/修复模板) ============
+  pattern:
+    enabled: true
+    # 声明态 markdown 文件(随版本库): pattern_key 与指纹锚点同口径(异常类型#类全名#方法)。
+    # 格式: YAML frontmatter(pattern_key/problem_type/risk_level/verify_gates/status)
+    #       + 正文 '## 根因模板' / '## 修复模板' 两章。解析失败拒绝启动(与台账同纪律)。
+    # 成熟度(案例数/回滚率)不在文件里存——那是运行时数据, V2.2 落 pattern_case 表聚合。
+    # 命中计数为内存态(重启清零), 只入日报的可见性统计。
+    location: patterns
+
+  # ============ 报告(V2.1) ============
+  report:
+    # 完整诊断报告双写至被治理工程 {repo}/.autofix/AF-xxx_修复报告.md,
+    # 一线开发在自己仓库里就能 grep 到历史诊断; dryRun 不双写(不污染被治理仓库 git status)。
+    repo-copy-enabled: true
+
   # ============ 调度 ============
   schedule:
     pull-interval-minutes: 30

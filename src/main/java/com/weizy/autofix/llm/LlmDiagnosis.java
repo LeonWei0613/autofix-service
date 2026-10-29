@@ -18,9 +18,20 @@ public class LlmDiagnosis {
     /** LLM 输出 JSON 为 snake_case(root_cause), 必须显式映射 */
     @JsonProperty("root_cause")
     private String rootCause;
+    /** 四要素之二: 影响范围(哪些功能/接口/表受影响, 不修的后果) */
+    @JsonProperty("impact_scope")
+    private String impactScope;
+    /** 四要素之三: 修复定义(改成什么样、分几步, 能直接指导改码) */
+    @JsonProperty("fix_definition")
+    private String fixDefinition;
+    /** 四要素之四: 防扩散策略(怎么验证不引入新问题、同类隐患点位) */
+    @JsonProperty("anti_regression")
+    private String antiRegression;
     /** high | medium | low */
     private String confidence;
     private String summary;
+    /** 首选修复的完整建议文本(代码/DDL); V2.2 PatchGenerator 的输入 */
+    private String patch;
 
     private List<Suggestion> suggestions = new ArrayList<>();
 
@@ -43,6 +54,15 @@ public class LlmDiagnosis {
 
     public boolean valid() {
         return rootCause != null && !rootCause.isBlank();
+    }
+
+    /**
+     * 是否具备进入补丁流程的资格(V2.2 PatchGenerator 消费; V2.1 只定义)。
+     * 置信度数值化 high=0.9 / medium=0.7 / low=0.5, 阈值 0.6 ——
+     * 即 low 整体降级为纯诊断, 不再生成补丁。
+     */
+    public boolean patchReady() {
+        return !"low".equals(confidenceLabel());
     }
 
     public String confidenceLabel() {
