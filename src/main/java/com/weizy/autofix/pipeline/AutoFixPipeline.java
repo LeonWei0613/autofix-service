@@ -123,7 +123,7 @@ public class AutoFixPipeline {
                         case "MR_FALLBACK" -> mrCreated++;
                         case "REVIEW_FAILED", "REDLINE" -> reviewFailed++;
                         case "ABORTED", "SKIPPED" -> patchAborted++;
-                        default -> { /* null: 未进补丁链路 */ }
+                        default -> { /* NONE: 未进补丁链路, 不计数 */ }
                     }
                     switch (r.outcome()) {
                         case PUSHED -> pushed++;
@@ -202,9 +202,13 @@ public class AutoFixPipeline {
     record Result(Outcome outcome, String reportPath, String note, String patternKey,
                   PatchFlow.PatchFlowResult patchResult) {
 
-        /** 补丁链路 outcome(null = 未进链路): runOnce 统计分发用 */
+        /**
+         * 补丁链路 outcome: NONE(未进链路) / PATCHED / MR_CREATED / ...
+         * 永不返回 null——switch on String 对 null 直接抛 NPE, 到不了 default
+         * (mode=off 时每条都会踩, 实测把 pushed/deduped 统计全部炸空)
+         */
         String patchOutcome() {
-            return patchResult == null ? null : patchResult.outcome();
+            return patchResult == null ? "NONE" : patchResult.outcome();
         }
     }
 
