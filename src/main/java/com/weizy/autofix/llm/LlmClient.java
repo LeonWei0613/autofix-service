@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.context.CodeContext;
 import com.weizy.autofix.ledger.Pattern;
+import com.weizy.autofix.patch.WorktreeContext;
 import com.weizy.autofix.signal.FingerprintAggregator;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -26,12 +27,15 @@ public class LlmClient {
 
     private final AutoFixProperties props;
     private final DiagnosisPromptBuilder promptBuilder;
+    private final ReviewPromptBuilder reviewPromptBuilder;
     private final ObjectMapper mapper = new ObjectMapper();
     private volatile HttpClient http;
 
-    public LlmClient(AutoFixProperties props, DiagnosisPromptBuilder promptBuilder) {
+    public LlmClient(AutoFixProperties props, DiagnosisPromptBuilder promptBuilder,
+                     ReviewPromptBuilder reviewPromptBuilder) {
         this.props = props;
         this.promptBuilder = promptBuilder;
+        this.reviewPromptBuilder = reviewPromptBuilder;
     }
 
     private HttpClient client() {
@@ -89,13 +93,77 @@ public class LlmClient {
         }
     }
 
+    /**
+     * V2.2 补丁自审(DiffChecklistGate 消费): 四要素对照裁定。
+     * 网络/解析失败返回 empty, gate 按"无法判定"降级——不把基础设施故障当成补丁问题。
+     */
+    public Optional<LlmReview> reviewPatch(WorktreeContext ctx) {
+        String key = props.getLlm().getApiKey();
+        if (key == null || key.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            String content = chat(ReviewPromptBuilder.REVIEW_SYSTEM_PROMPT,
+                    reviewPromptBuilder.buildChecklistPrompt(ctx));
+            return parseReview(content);
+        } catch (Exception ex) {
+            log.error("补丁自审 LLM 调用失败: {}", ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * V2.2 补丁修订(ReviewPipeline 修订轮消费): 输出修订后的完整 diff 文本;
+     * LLM 明确放弃(revised:false)或调用失败返回 empty——调用方终止修订, 不硬凑。
+     */
+    public Optional<String> revisePatch(WorktreeContext ctx, java.util.List<String> findings) {
+        String key = props.getLlm().getApiKey();
+        if (key == null || key.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            String content = chat(ReviewPromptBuilder.REVIEW_SYSTEM_PROMPT,
+                    reviewPromptBuilder.buildRevisePrompt(ctx, findings));
+            String s = content.trim();
+            // LLM 放弃修订: 返回 {"revised": false, ...}
+            if (s.startsWith("{") && s.contains("\"revised\"")) {
+                JsonNode node = mapper.readTree(s.substring(s.indexOf('{'), s.lastIndexOf('}') + 1));
+                if (!node.path("revised").asBoolean(true)) {
+                    log.info("LLM 放弃修订: {}", node.path("reason").asText("(未说明)"));
+                    return Optional.empty();
+                }
+                return Optional.empty();
+            }
+            return Optional.of(s);
+        } catch (Exception ex) {
+            log.error("补丁修订 LLM 调用失败: {}", ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private Optional<LlmReview> parseReview(String content) throws Exception {
+        String s = content.trim();
+        int l = s.indexOf('{');
+        int r = s.lastIndexOf('}');
+        if (l < 0 || r <= l) {
+            return Optional.empty();
+        }
+        LlmReview review = mapper.readValue(s.substring(l, r + 1), LlmReview.class);
+        return review.valid() ? Optional.of(review) : Optional.empty();
+    }
+
     String chat(String userPrompt) throws Exception {
+        return chat(DiagnosisPromptBuilder.SYSTEM_PROMPT, userPrompt);
+    }
+
+    /** V2.2: 审查/修订阶段用独立 system 人设(裁定者而非诊断者) */
+    String chat(String systemPrompt, String userPrompt) throws Exception {
         String url = props.getLlm().getBaseUrl().replaceAll("/+$", "") + "/chat/completions";
         String body = mapper.writeValueAsString(new java.util.LinkedHashMap<>() {{
             put("model", props.getLlm().getModel());
             put("temperature", 0.2);
             put("messages", java.util.List.of(
-                    java.util.Map.of("role", "system", "content", DiagnosisPromptBuilder.SYSTEM_PROMPT),
+                    java.util.Map.of("role", "system", "content", systemPrompt),
                     java.util.Map.of("role", "user", "content", userPrompt)));
         }});
 

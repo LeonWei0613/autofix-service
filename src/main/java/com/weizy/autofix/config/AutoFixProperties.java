@@ -30,6 +30,9 @@ public class AutoFixProperties {
     private Exempt exempt = new Exempt();
     private Pattern pattern = new Pattern();
     private Report report = new Report();
+    private Patch patch = new Patch();
+    private Grading grading = new Grading();
+    private Mr mr = new Mr();
 
     /** logstore -> 本地仓库路径, 代码上下文源(只读) */
     private Map<String, String> repos = new LinkedHashMap<>();
@@ -223,6 +226,76 @@ public class AutoFixProperties {
          * 让一线开发在自己仓库里就能 grep 到历史诊断; dryRun 不双写。
          */
         private boolean repoCopyEnabled = true;
+    }
+
+    /**
+     * V2.2 半自动闭环总开关。三态而不是两个 bool:
+     * off/dry-run/full 描述的是同一条链路走到哪一段, 用 mode 能避免
+     * "enabled=false 但其实还想跑 gate"这种靠 bool 组合猜语义的配置。
+     * 上线步骤要求先 dry-run 干跑一周(只产补丁与 gate 报告, 不碰远端), 再切 full。
+     */
+    @Data
+    public static class Patch {
+        /** off = 纯诊断(V1 形态); dry-run = 补丁+审查+报告, 不建分支不提 MR; full = 分支+MR 全链路 */
+        private String mode = "off";
+
+        public boolean off() {
+            return "off".equalsIgnoreCase(mode);
+        }
+
+        public boolean dryRun() {
+            return "dry-run".equalsIgnoreCase(mode) || "dryrun".equalsIgnoreCase(mode);
+        }
+
+        public boolean full() {
+            return "full".equalsIgnoreCase(mode);
+        }
+
+        /** 每轮最多跑几条补丁链路: mvn compile 是分钟级动作, 不限额会把整轮拉取拖死 */
+        private int maxPerRun = 1;
+        /** 审查轮数上限(方案决策 4: 轮数上限 5 是成本护栏) */
+        private int maxReviewRounds = 5;
+        /** 被治理工程 JDK 目录; 空=继承本进程 JAVA_HOME(autofix 与被治理工程同为 JDK21) */
+        private String javaHome = "";
+        /** worktree 根目录; 空=各被治理仓库同级 .autofix-wt/{service} */
+        private String worktreeRoot = "";
+        /** 补丁提交的 git author(独立于开发机全局配置, MR 里一眼能认出是系统产出) */
+        private String gitAuthorName = "autofix-bot";
+        private String gitAuthorEmail = "autofix@xiaoluyy.local";
+        /** 只对这些 logstore 工程启用补丁链路(干跑灰度用); 空=全部 */
+        private List<String> includeServices = new ArrayList<>();
+        /** 补丁链路各步命令超时(秒) */
+        private int compileTimeoutSeconds = 300;
+        private int testTimeoutSeconds = 600;
+        private int gitTimeoutSeconds = 60;
+    }
+
+    /** 分级判定(V2.2): 对象是补丁 diff 的性质, 不是问题类型(方案决策 2) */
+    @Data
+    public static class Grading {
+        /** 敏感包路径片段(逗号分隔, 不分大小写): 命中即强制红线, 宁可误降不可误放 */
+        private String sensitivePackages =
+                "pay,refund,price,fee,balance,account,trade,bill,invoice,"
+                        + "auth,login,token,session,credential,secret,"
+                        + "prescribe,diagnosis,recipe,medical,patient,"
+                        + "transaction,lock,idempotent";
+        /** 补丁行数(+行)超过该值降级人工 */
+        private int maxDiffLines = 80;
+        /** 补丁文件数超过该值降级人工 */
+        private int maxDiffFiles = 3;
+    }
+
+    /** MR 发布(V2.2): 无 API 凭证时降级为 push 分支 + 卡片贴链接 */
+    @Data
+    public static class Mr {
+        /** GitLab 兼容 API token(Codeup 兼容); 空=降级 MR_FALLBACK */
+        private String apiToken = "";
+        /** API 基址, 如 https://codeup.aliyun.com/api/v4 */
+        private String apiUrl = "";
+        /** 项目 ID 或 namespace%2Fname 编码路径 */
+        private String projectId = "";
+        /** MR 目标分支(默认 b_merge, 与团队发布分支规范一致) */
+        private String targetBranch = "b_merge";
     }
 
     public boolean ready() {

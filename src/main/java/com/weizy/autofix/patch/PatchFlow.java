@@ -1,0 +1,245 @@
+package com.weizy.autofix.patch;
+
+import com.weizy.autofix.config.AutoFixProperties;
+import com.weizy.autofix.gitops.GitBranchOperator;
+import com.weizy.autofix.gitops.MrPublisher;
+import com.weizy.autofix.llm.LlmDiagnosis;
+import com.weizy.autofix.ledger.FixRecordStore;
+import com.weizy.autofix.ledger.Pattern;
+import com.weizy.autofix.ledger.PatternCaseStore;
+import com.weizy.autofix.pipeline.GradingDecider;
+import com.weizy.autofix.review.ReviewPipeline;
+import com.weizy.autofix.report.ReportWriter;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Component;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * V2.2 半自动闭环编排器: 把分级/生成/应用/审查/分支/MR/台账串成一条链。
+ *
+ * 编排放一个类(而不是塞进 AutoFixPipeline): 流水线的主职责是"信号->卡片->台账",
+ * 补丁链路是它身后的重装部队——分钟级、带副作用(worktree/MR)、有独立的失败语义。
+ * 混在 processOne 里会让 400 行的流水线膨胀成不可读的巨型方法。
+ *
+ * 全链异常隔离: 任何一步失败都不抛回流水线——工单(卡片+报告+台账)已经成立,
+ * 补丁链路是增强交付, 它的失败只降级交付物(报告里写明卡在哪一步), 不作废工单。
+ */
+@Slf4j
+@Component
+public class PatchFlow {
+
+    private final AutoFixProperties props;
+    private final GradingDecider grading;
+    private final PatchGenerator generator;
+    private final PatchApplier applier;
+    private final WorktreeManager worktrees;
+    private final ReviewPipeline reviewPipeline;
+    private final GitBranchOperator branches;
+    private final MrPublisher mrPublisher;
+    private final FixRecordStore ledger;
+    private final PatternCaseStore cases;
+    private final ReportWriter reportWriter;
+
+    public PatchFlow(AutoFixProperties props, GradingDecider grading, PatchGenerator generator,
+                     PatchApplier applier, WorktreeManager worktrees, ReviewPipeline reviewPipeline,
+                     GitBranchOperator branches, MrPublisher mrPublisher,
+                     FixRecordStore ledger, PatternCaseStore cases, ReportWriter reportWriter) {
+        this.props = props;
+        this.grading = grading;
+        this.generator = generator;
+        this.applier = applier;
+        this.worktrees = worktrees;
+        this.reviewPipeline = reviewPipeline;
+        this.branches = branches;
+        this.mrPublisher = mrPublisher;
+        this.ledger = ledger;
+        this.cases = cases;
+        this.reportWriter = reportWriter;
+    }
+
+    /**
+     * 是否应为本工单启动补丁链路——前置条件一次算完, 流水线只问一次:
+     * 配置开着(dry-run/full) + 服务在灰度白名单内 + 诊断具备资格(patchReady)。
+     * repoPath 为空的工单(仓库映射缺失)在 run() 内部再拦截(返回 SKIPPED 有原因)。
+     */
+    public boolean shouldAttempt(String service, boolean diagnosisPresent, boolean patchReady) {
+        if (props.getPatch().off()) {
+            return false;
+        }
+        List<String> include = props.getPatch().getIncludeServices();
+        if (include != null && !include.isEmpty() && !include.contains(service)) {
+            return false;
+        }
+        return diagnosisPresent && patchReady;
+    }
+
+    /**
+     * 执行补丁链路。模式三态: dry-run 走到审查为止(报告披露 gate 结果, 不碰远端);
+     * full 走到 MR; off 时本方法不该被调到(shouldAttempt 已挡)。
+     *
+     * @param diagnosis 本次 LLM 诊断(审查的对照基准; 显式传参而非线程状态,
+     *                  全局可变状态会把两条并发工单的基准串线)
+     * @return outcome 供流水线 Result 与日报统计: PATCHED / MR_CREATED / MR_FALLBACK /
+     *                 REVIEW_FAILED / REDLINE / ABORTED / SKIPPED
+     */
+    public PatchFlowResult run(String afNo, String service, Path repoPath,
+                               String rawPatch, Optional<Pattern> pattern,
+                               LlmDiagnosis diagnosis, boolean pipelineDryRun) {
+        if (repoPath == null) {
+            return done("SKIPPED", "仓库映射缺失(logstore " + service + " 无 repos 配置), 无法建 worktree");
+        }
+        // ① 分级(在生成之前: 红线根本不调 PatchGenerator, 方案决策 3)
+        GradingDecider.Grade grade = grading.decide(rawPatch, pattern);
+        if (grade.redline()) {
+            // 红线原因写进报告: "为什么这条只出诊断"必须可回答, 否则半年后没人记得规则
+            appendReport(afNo, pipelineDryRun, renderSection("补丁链路: 红线终止(REDLINE)", grade.reasons(), List.of()));
+            return done("REDLINE", String.join("; ", grade.reasons()));
+        }
+
+        // ② 生成与预校验(失败即 ABORTED, 不重试——防 LLM 硬凑)
+        Optional<PatchGenerator.GeneratedPatch> generated = generator.generate(repoPath, rawPatch);
+        if (generated.isEmpty()) {
+            appendReport(afNo, pipelineDryRun, renderSection("补丁链路: 生成终止(ABORTED)",
+                    List.of(generator.lastAbortReason()), List.of()));
+            return done("ABORTED", generator.lastAbortReason());
+        }
+        PatchGenerator.GeneratedPatch patch = generated.get();
+
+        // ③ worktree + 应用(修复动作全部发生在隔离 worktree, 方案决策 7)
+        Path worktree;
+        try {
+            worktree = worktrees.ensure(service, repoPath);
+        } catch (Exception ex) {
+            return done("ABORTED", "worktree 建立失败: " + ex.getMessage());
+        }
+        String applyErr = applier.apply(worktree, patch.text());
+        if (applyErr != null) {
+            worktrees.remove(service, repoPath);
+            return done("ABORTED", "补丁应用失败: " + applyErr);
+        }
+
+        // ④ 多轮审查(gate 链 + 修订状态机)
+        WorktreeContext ctx = new WorktreeContext(afNo, service, repoPath, worktree,
+                patch.text(), diagnosis);
+        ReviewPipeline.ReviewOutcome review = reviewPipeline.review(ctx, props.getPatch().getMaxReviewRounds());
+        appendReport(afNo, pipelineDryRun, renderSection(
+                "补丁审查(" + review.status() + ", " + review.rounds() + " 轮)",
+                review.reason() == null ? List.of() : List.of(review.reason()),
+                review.evidence()));
+        if (!review.passed()) {
+            worktrees.remove(service, repoPath);
+            recordCase(pattern, afNo, patch, "REJECTED", pipelineDryRun);
+            return done(review.status() == ReviewPipeline.ReviewStatus.REDLINE
+                    ? "REVIEW_FAILED" : "REVIEW_FAILED", review.reason());
+        }
+
+        // ⑤ dry-run 模式到此为止: 分支/MR 是"碰远端"的分界线。
+        // 流水线试跑(pipelineDryRun)同样停在这: push 是不可逆动作, 绝不进试跑;
+        // 试跑验证的是生成/应用/审查这段可逆链路
+        if (props.getPatch().dryRun() || pipelineDryRun) {
+            worktrees.remove(service, repoPath);
+            recordCase(pattern, afNo, patch, "STABLE", pipelineDryRun);
+            return new PatchFlowResult("PATCHED", "SEMI", null, null,
+                    review.rounds(), null, patch.radius() + "; 未建分支未提 MR(patch dry-run 或流水线试跑)");
+        }
+
+        // ⑥ full 模式: 双基准分支 + MR
+        String mergeWt = worktrees.worktreePath(service + "-merge", repoPath).toString();
+        String title = pattern.map(Pattern::title).orElse(null);
+        GitBranchOperator.PublishResult published = branches.publish(
+                afNo, service, repoPath, worktree, mergeWt, title);
+        String mrUrl = null;
+        String outcome;
+        String note = published.reason();
+        if (published.branchesReady() && published.mergeBranch() != null) {
+            MrPublisher.MrResult mr = mrPublisher.create(afNo, repoPath, published.mergeBranch(), title);
+            mrUrl = mr.url();
+            outcome = mr.outcome().equals("MR_CREATED") ? "MR_CREATED" : "MR_FALLBACK";
+            if (!mr.outcome().equals("MR_CREATED") && note == null) {
+                note = "MR 未创建(降级): " + mr.url();
+            }
+        } else if ("FALLBACK".equals(published.status())) {
+            outcome = "MR_FALLBACK";
+        } else {
+            outcome = "ABORTED";
+            if (note == null) {
+                note = "分支发布失败";
+            }
+        }
+        // full 模式保留 worktree(fix 分支提交在里面; 分支已推, worktree 留给人工复核补丁原文);
+        // 失败路径则清理
+        if ("ABORTED".equals(outcome)) {
+            worktrees.remove(service, repoPath);
+        }
+        recordCase(pattern, afNo, patch, "STABLE", pipelineDryRun);
+        String branchName = published.mergeBranch() != null
+                ? published.mergeBranch() : published.fixBranch();
+        return new PatchFlowResult(outcome, "SEMI", branchName, mrUrl, review.rounds(), note, patch.radius());
+    }
+
+    /** 命中模式才记案例(成熟度是模式的属性; 未命中模式的修复无模式可归属) */
+    private void recordCase(Optional<Pattern> pattern, String afNo,
+                            PatchGenerator.GeneratedPatch patch, String outcome, boolean pipelineDryRun) {
+        // 试跑不记: 成熟度只认真实修复, 试跑 afNo 连台账记录都没有
+        if (pipelineDryRun) {
+            return;
+        }
+        pattern.ifPresent(p -> cases.insert(p.key(), afNo, patch.radius(), outcome));
+    }
+
+    private PatchFlowResult done(String outcome, String note) {
+        return new PatchFlowResult(outcome, null, null, null, 0, note, null);
+    }
+
+    private void appendReport(String afNo, boolean dryRun, String markdown) {
+        reportWriter.appendSection(afNo, dryRun, markdown);
+    }
+
+    /** 报告小节渲染: 判定原因与证据链都进报告(方案验收: 全流程报告可回放) */
+    private String renderSection(String title, List<String> reasons, List<String> evidence) {
+        StringBuilder sb = new StringBuilder("\n## ").append(title).append("\n\n");
+        if (!reasons.isEmpty()) {
+            sb.append("- 判定: ").append(String.join("; ", reasons)).append('\n');
+        }
+        if (!evidence.isEmpty()) {
+            sb.append("- 审查证据链:\n");
+            for (String e : evidence) {
+                sb.append("  - ").append(e).append('\n');
+            }
+        }
+        if (reasons.isEmpty() && evidence.isEmpty()) {
+            sb.append("- (无附加信息)\n");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * @param outcome     PATCHED / MR_CREATED / MR_FALLBACK / REVIEW_FAILED / REDLINE / ABORTED / SKIPPED
+     * @param mode        台账 mode 列(SEMI; AUTO 档 V2.2 也记 SEMI——免审合入 V2.3 才有 AUTO)
+     * @param branchName  merge/AF-xxx(优先)或 fix/AF-xxx
+     * @param radius      变更半径摘要(文件数/行数)
+     */
+    public record PatchFlowResult(String outcome, String mode, String branchName, String mrUrl,
+                                  int reviewRounds, String note, String radius) {
+
+        public boolean attempted() {
+            return !"SKIPPED".equals(outcome);
+        }
+
+        /** 日报/摘要用: 链路最终交付了什么 */
+        public String brief() {
+            return switch (outcome) {
+                case "MR_CREATED" -> "MR 已挂 b_merge";
+                case "MR_FALLBACK" -> "分支已推(MR 降级)";
+                case "PATCHED" -> "补丁通过审查(dry-run)";
+                case "REVIEW_FAILED" -> "审查未通过转人工";
+                case "REDLINE" -> "红线终止(只出诊断)";
+                case "ABORTED" -> "补丁链路终止";
+                default -> note == null ? "跳过" : note;
+            };
+        }
+    }
+}

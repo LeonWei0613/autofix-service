@@ -12,6 +12,7 @@ import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.ledger.ResolveStatus;
 import com.weizy.autofix.llm.LlmClient;
 import com.weizy.autofix.llm.LlmDiagnosis;
+import com.weizy.autofix.patch.PatchFlow;
 import com.weizy.autofix.report.ReportWriter;
 import com.weizy.autofix.signal.ErrorEvent;
 import com.weizy.autofix.signal.FingerprintAggregator;
@@ -56,6 +57,7 @@ public class AutoFixPipeline {
     private final FixRecordStore ledger;
     private final ExemptionStore exemptions;
     private final PatternMatcher patternMatcher;
+    private final PatchFlow patchFlow;
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -96,15 +98,32 @@ public class AutoFixPipeline {
             int exempted = 0;
             int exemptedEvents = 0;
             int patternMatched = 0;
+            // V2.2 补丁链路产出计数(日报口径: MR 待合入数是关键运营指标)
+            int patched = 0;
+            int mrCreated = 0;
+            int reviewFailed = 0;
+            int patchAborted = 0;
+            int patchBudget = props.getPatch().getMaxPerRun();
             // 规则 -> 命中事件数: 汇总卡与 /run/now 靠它回答"哪条豁免规则吞得最多"
             Map<String, Integer> exemptByRule = new LinkedHashMap<>();
             List<String> failedItems = new ArrayList<>();
             List<String> dryRunReports = new ArrayList<>();
             for (FingerprintAggregator.AggregatedError agg : aggs) {
                 try {
-                    Result r = processOne(agg, dryRun);
+                    Result r = processOne(agg, dryRun, patchBudget);
                     if (r.patternKey() != null) {
                         patternMatched++;
+                    }
+                    if (r.patchResult() != null && r.patchResult().attempted()) {
+                        patchBudget--; // mvn compile 分钟级: 单轮限额是防整轮被拖死的硬护栏
+                    }
+                    switch (r.patchOutcome()) {
+                        case "PATCHED" -> patched++;
+                        case "MR_CREATED" -> mrCreated++;
+                        case "MR_FALLBACK" -> mrCreated++;
+                        case "REVIEW_FAILED", "REDLINE" -> reviewFailed++;
+                        case "ABORTED", "SKIPPED" -> patchAborted++;
+                        default -> { /* null: 未进补丁链路 */ }
                     }
                     switch (r.outcome()) {
                         case PUSHED -> pushed++;
@@ -144,6 +163,10 @@ public class AutoFixPipeline {
             if (patternMatched > 0) {
                 summary.put("patternMatched", patternMatched);
             }
+            if (mrCreated > 0 || patched > 0 || reviewFailed > 0 || patchAborted > 0) {
+                summary.put("patch", Map.of("patched", patched, "mrCreated", mrCreated,
+                        "reviewFailed", reviewFailed, "aborted", patchAborted));
+            }
             if (exemptedEvents > 0) {
                 summary.put("exemptedEvents", exemptedEvents);
                 summary.put("exemptByRule", exemptByRule);
@@ -172,10 +195,17 @@ public class AutoFixPipeline {
      * 单条处理结果。用 record 而不是把字段挂在 enum 上:
      * enum 常量是单例, 往它身上写字段会让多条结果互相覆盖(只剩最后一条)。
      *
-     * @param note      EXEMPTED 时是命中的规则标识, 其余情况是决策原因(仅供日志与摘要)
-     * @param patternKey 命中的模式 key(未命中为 null)——本轮模式命中统计的数据源
+     * @param note        EXEMPTED 时是命中的豁免规则标识, 其余情况是决策原因(仅供日志与摘要)
+     * @param patternKey  命中的模式 key(未命中为 null)——本轮模式命中统计的数据源
+     * @param patchResult 补丁链路结果(未进链路为 null)——补丁统计与预算扣减的数据源
      */
-    record Result(Outcome outcome, String reportPath, String note, String patternKey) {
+    record Result(Outcome outcome, String reportPath, String note, String patternKey,
+                  PatchFlow.PatchFlowResult patchResult) {
+
+        /** 补丁链路 outcome(null = 未进链路): runOnce 统计分发用 */
+        String patchOutcome() {
+            return patchResult == null ? null : patchResult.outcome();
+        }
     }
 
     enum Outcome {PUSHED, DEDUPED, EXEMPTED, DRY_RUN}
@@ -190,7 +220,7 @@ public class AutoFixPipeline {
     record Decision(boolean push, ResolveStatus status, int pushCount, String reason) {
     }
 
-    Result processOne(FingerprintAggregator.AggregatedError agg, boolean dryRun) {
+    Result processOne(FingerprintAggregator.AggregatedError agg, boolean dryRun, int patchBudget) {
         // ① 豁免拦截。放在最前面: 命中就不建上下文、不调 LLM, 这两步是整条链路最贵的
         // (git 多引用逐个读文件 + 一次大模型调用)。试跑仍然跑匹配但不计数不改台账,
         // 否则无法验证"这条规则到底能不能拦住它"。
@@ -202,7 +232,7 @@ public class AutoFixPipeline {
             }
             log.info("[{}] 豁免{}: {} 本轮 {} 次, 原因={}", agg.getFingerprint(),
                     dryRun ? "(试跑不计数)" : "", rule.label(), agg.getCount(), rule.reason());
-            return new Result(Outcome.EXEMPTED, null, rule.label(), null);
+            return new Result(Outcome.EXEMPTED, null, rule.label(), null, null);
         }
 
         // ② 状态感知退避。试跑绕开: 否则验证时历史指纹全被挡下, 什么都看不到
@@ -216,7 +246,7 @@ public class AutoFixPipeline {
                 }
             }
             log.info("[{}] 不推送({}), 仅累计 {} 次", agg.getFingerprint(), d.reason(), agg.getCount());
-            return new Result(Outcome.DEDUPED, null, d.reason(), null);
+            return new Result(Outcome.DEDUPED, null, d.reason(), null, null);
         }
 
         String afNo = dryRun ? reportWriter.nextDryRunNo() : nextFreeAfNo();
@@ -236,10 +266,14 @@ public class AutoFixPipeline {
         // 否则一旦后续环节抛异常, 群里会留下一张无据可查、也不进台账的孤卡片
         reportWriter.write(afNo, agg, ctx, diagnosis, card, dryRun);
         if (dryRun) {
-            // 卡片仍构造但不发: 构造本身也是要验证的一环(模板/转义/长度截断)
-            log.info("[dry-run][{}] 完成: 诊断={} 报告={}", afNo,
-                    diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", reportPath);
-            return new Result(Outcome.DRY_RUN, reportPath, d.reason(), patternKey);
+            // 卡片仍构造但不发: 构造本身也是要验证的一环(模板/转义/长度截断)。
+            // 试跑也跑补丁链路(全链路验证是试跑的存在意义), PatchFlow 内部把试跑
+            // 强制停在"不碰远端"; 异常隔离在 tryPatch 里, 不会炸掉试跑结果本身
+            PatchFlow.PatchFlowResult pr = tryPatch(afNo, agg, ctx, diagnosis, pattern, dryRun, patchBudget);
+            log.info("[dry-run][{}] 完成: 诊断={} 报告={} 补丁={}", afNo,
+                    diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", reportPath,
+                    pr == null ? "(未进链路)" : pr.brief());
+            return new Result(Outcome.DRY_RUN, reportPath, d.reason(), patternKey, pr);
         }
         boolean sent = cardSender.send(card);
         long nowSec = System.currentTimeMillis() / 1000;
@@ -247,7 +281,44 @@ public class AutoFixPipeline {
                 d.status(), d.pushCount(), nextRemindAt(d.pushCount(), nowSec));
         log.info("[{}] 完成: 第{}次提醒({}) 状态={} 诊断={} 推送={}", afNo, d.pushCount(), d.reason(),
                 d.status(), diagnosis.isPresent() ? diagnosis.get().confidenceLabel() : "无", sent);
-        return new Result(Outcome.PUSHED, reportPath, d.reason(), patternKey);
+        // 补丁链路在卡片推送与台账落盘之后: 推送不可逆必须先发生; 补丁是增强交付,
+        // 它的失败只降级交付物(报告里写明卡在哪一步), 不作废工单
+        PatchFlow.PatchFlowResult patchResult = tryPatch(afNo, agg, ctx, diagnosis, pattern, dryRun, patchBudget);
+        return new Result(Outcome.PUSHED, reportPath, d.reason(), patternKey, patchResult);
+    }
+
+    /**
+     * 补丁链路入口(V2.2)。三重前置: 预算未尽 + shouldAttempt(配置开/白名单内/诊断具备资格)
+     * + 仓库可解析(上下文实测路径优先, 缺失退配置映射; 都没有则 PatchFlow 返回 SKIPPED)。
+     *
+     * 仓库优先用 CodeContext 实测路径: CodeContextProvider 建上下文时已验证过存在与可读;
+     * repos 配置映射是映本, 两者不一致时以实测为准。
+     *
+     * @return 未进链路或链路异常时返回 null——异常不拖垮工单, 只在报告/日志里留痕
+     */
+    private PatchFlow.PatchFlowResult tryPatch(String afNo, FingerprintAggregator.AggregatedError agg,
+                                               CodeContext ctx, Optional<LlmDiagnosis> diagnosis,
+                                               Optional<Pattern> pattern, boolean dryRun, int patchBudget) {
+        String service = agg.getLast().getLogstore();
+        if (patchBudget <= 0 || !patchFlow.shouldAttempt(service, diagnosis.isPresent(),
+                diagnosis.map(LlmDiagnosis::patchReady).orElse(false))) {
+            return null;
+        }
+        String repoPath = ctx.getRepoPath() != null && !ctx.getRepoPath().isBlank()
+                ? ctx.getRepoPath() : props.getRepos().get(service);
+        try {
+            PatchFlow.PatchFlowResult r = patchFlow.run(afNo, service,
+                    repoPath == null ? null : Path.of(repoPath),
+                    diagnosis.get().getPatch(), pattern, diagnosis.get(), dryRun);
+            // 试跑不写台账: 试跑 afNo 不在 fix_record 里, update 匹配 0 行虽无害但意图混乱
+            if (!dryRun) {
+                ledger.updatePatchInfo(afNo, r.mode(), r.branchName(), r.mrUrl(), r.reviewRounds());
+            }
+            return r;
+        } catch (Exception ex) {
+            log.error("[{}] 补丁链路异常(不阻断工单): {}", afNo, ex.getMessage(), ex);
+            return null;
+        }
     }
 
     /**

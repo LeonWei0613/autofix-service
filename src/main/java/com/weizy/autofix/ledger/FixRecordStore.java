@@ -156,6 +156,15 @@ public class FixRecordStore {
                 {"resolved_at", "INTEGER DEFAULT 0"},
                 // 老行没有锚点键, 只能留 NULL: 行号已随发版漂移, 事后无法可靠反推当时的类#方法
                 {"anchor_key", "TEXT"},
+                // V2.2 半自动闭环: 工单从"报警记录"升级为"执行记录"。
+                // 老行/纯诊断行这些列为 NULL —— NULL 即"未进补丁流程", 与空字符串区分开
+                {"mode", "TEXT"},               // MANUAL / SEMI / AUTO(修复方式)
+                {"branch_name", "TEXT"},          // fix/AF-xxx 与 merge/AF-xxx
+                {"mr_url", "TEXT"},               // MR 或降级后的仓库链接
+                {"review_rounds", "INTEGER DEFAULT 0"},
+                {"merged_by", "TEXT"},            // human / autofix(V2.3 自动合入才会有 autofix)
+                {"reverted", "INTEGER DEFAULT 0"},
+                {"revert_of", "TEXT"},             // 被回滚工单的 af_no, 防回滚动作自己再开单死循环
         };
         try (Statement st = c.createStatement()) {
             for (String[] a : adds) {
@@ -256,6 +265,98 @@ public class FixRecordStore {
             log.error("按工单号查询失败 {}: {}", afNo, ex.getMessage());
         }
         return Optional.empty();
+    }
+
+    /**
+     * 补丁执行信息(V2.2 扩列的只读视图)。独立于 FixRecord 的原因: 那个 record 已 20 字段,
+     * 大多数消费方(去重/状态机/日报)不需要这七列; 硬塞进去会让每个构造点都背上噪音。
+     * NULL 语义: 未进补丁流程(纯诊断工单)。
+     */
+    public record PatchInfo(String mode, String branchName, String mrUrl,
+                            int reviewRounds, String mergedBy, int reverted, String revertOf) {
+
+        public boolean patchAttempted() {
+            return mode != null && !mode.isBlank();
+        }
+    }
+
+    /** 按工单号查补丁执行信息 */
+    public Optional<PatchInfo> patchInfo(String afNo) {
+        String sql = "SELECT mode, branch_name, mr_url, review_rounds, merged_by, reverted, revert_of " +
+                "FROM fix_record WHERE af_no=? LIMIT 1";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, afNo);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(new PatchInfo(
+                        rs.getString("mode"), rs.getString("branch_name"), rs.getString("mr_url"),
+                        rs.getInt("review_rounds"), rs.getString("merged_by"),
+                        rs.getInt("reverted"), rs.getString("revert_of")));
+            }
+        } catch (Exception ex) {
+            log.error("补丁执行信息查询失败 {}: {}", afNo, ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 补丁链路结束后回写执行信息(作用于该工单行; af_no 是主键直接定位)。
+     * 字段可空: 不改的传 null, 用 COALESCE 保留原值——重跑审查只更新轮数时不冲掉分支名。
+     */
+    public boolean updatePatchInfo(String afNo, String mode, String branchName,
+                                   String mrUrl, Integer reviewRounds) {
+        String sql = "UPDATE fix_record SET mode=COALESCE(?,mode), branch_name=COALESCE(?,branch_name), " +
+                "mr_url=COALESCE(?,mr_url), review_rounds=COALESCE(?,review_rounds), updated_at=? " +
+                "WHERE af_no=?";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, mode);
+            ps.setString(2, branchName);
+            ps.setString(3, mrUrl);
+            ps.setObject(4, reviewRounds);
+            ps.setLong(5, System.currentTimeMillis() / 1000);
+            ps.setString(6, afNo);
+            return ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("补丁执行信息回写失败 {}: {}", afNo, ex.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 人工合入后标记(merged_by=human); V2.3 自动合入才会写 autofix。
+     * 合入检测先不自动化: 靠人调用 admin 接口或查 MR 状态。
+     */
+    public boolean markMerged(String afNo, String mergedBy) {
+        String sql = "UPDATE fix_record SET merged_by=?, updated_at=? WHERE af_no=?";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, mergedBy);
+            ps.setLong(2, System.currentTimeMillis() / 1000);
+            ps.setString(3, afNo);
+            return ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("合人标记失败 {}: {}", afNo, ex.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 误合并回滚标记(V2.2 阶段人工对 merge/AF-* 分支 revert 后调):
+     * reverted=1 + revert_of 链回原工单——防同一问题回滚动作又触发新工单、形成自动修复死循环。
+     */
+    public boolean markReverted(String afNo, String revertOf) {
+        String sql = "UPDATE fix_record SET reverted=1, revert_of=?, updated_at=? " +
+                "WHERE af_no=? AND COALESCE(reverted,0)=0";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, revertOf);
+            ps.setLong(2, System.currentTimeMillis() / 1000);
+            ps.setString(3, afNo);
+            return ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("回滚标记失败 {}: {}", afNo, ex.getMessage());
+            return false;
+        }
     }
 
     /** 指纹的当前状态行(rowid 最大者); 无记录返回 empty(= 新问题) */

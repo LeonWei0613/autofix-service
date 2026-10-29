@@ -83,6 +83,33 @@ public class ReportWriter {
         }
     }
 
+    /**
+     * V2.2 补丁链路事后追加小节(主报告)。
+     *
+     * 补丁链路在卡片推送与报告落盘**之后**才跑完(推送不可逆, 必须先发生),
+     * 它的产出(分级原因/审查证据链/MR 链接)只能追加——重建整份报告会把
+     * 已推送卡片引用的内容换掉, 卡片与报告就对不上了。
+     * 工程内副本不追加: 它是诊断时点的快照, 补丁进展以主报告为准(同一工单
+     * 两份文档各自职责不同, 不追求逐字同步)。
+     */
+    public void appendSection(String afNo, boolean dryRun, String markdown) {
+        if (markdown == null || markdown.isBlank()) {
+            return;
+        }
+        try {
+            Path file = reportDir(dryRun).resolve(afNo + ".md");
+            if (Files.exists(file)) {
+                Files.writeString(file, markdown, StandardCharsets.UTF_8,
+                        java.nio.file.StandardOpenOption.APPEND);
+            } else {
+                log.warn("报告不存在, 无法追加补丁小节: {}", file);
+            }
+        } catch (Exception ex) {
+            // 追加失败不阻断补丁链路主流程(分支/MR 已产出), 只损失报告可回放性
+            log.error("报告追加失败 {}: {}", afNo, ex.getMessage());
+        }
+    }
+
     /** 报告目录; 流水线需要它来算卡片里引用的绝对路径, 必须与 write() 落盘位置一致 */
     public Path reportDir(boolean dryRun) {
         Path dir = Path.of(props.getWorkdir(), "reports");

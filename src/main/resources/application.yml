@@ -172,6 +172,50 @@ autofix:
     # 命中计数为内存态(重启清零), 只入日报的可见性统计。
     location: patterns
 
+  # ============ 补丁链路(V2.2 半自动闭环) ============
+  patch:
+    # off=纯诊断(V1 形态, 默认); dry-run=补丁+审查+报告, 不建分支不提 MR;
+    # full=分支+MR 全链路。上线节奏(方案): 先单工程 dry-run 干跑 1 周再切 full,
+    # 全程 include-services 控制灰度范围。
+    mode: off
+    # 只对这些 logstore 工程启用补丁链路(空=全部); 单工程灰度的总闸
+    include-services: []
+    # include-services: cloudonlineapi
+    # 每轮最多跑几条补丁链路: mvn compile 分钟级, 不限额会拖死整轮拉取
+    max-per-run: 1
+    # 审查轮数上限(方案决策 4: 成本护栏, 只兑底防失控, 不该成为常态出口)
+    max-review-rounds: 5
+    # 被治理工程 JDK 目录; 空=继承本进程 JAVA_HOME(autofix 与被治理工程同为 JDK21)。
+    # mvn 脚本 JAVA_HOME 空时会用 brew 最新 JDK, Lombok 静默失效满屏找不到符号(V2.1 实测坑)
+    java-home: ""
+    # worktree 根目录; 空=各被治理仓库同级 .autofix-wt/{service}(不碰被治理工程工作区)
+    worktree-root: ""
+    # 补丁提交的 git author: MR 里一眼能认出是系统产出
+    git-author-name: autofix-bot
+    git-author-email: autofix@xiaoluyy.local
+    compile-timeout-seconds: 300
+    test-timeout-seconds: 600
+    git-timeout-seconds: 60
+
+  # ============ 分级判定(V2.2) ============
+  grading:
+    # 敏感路径片段(逗号分隔): 命中强制红线转人工。代码里另有一份**硬编码底线**
+    # 不可配置删除——配置可扩不可缩(方案决策 2)
+    sensitive-packages: "pay,refund,price,fee,balance,account,trade,bill,invoice,auth,login,token,session,credential,secret,prescribe,diagnosis,recipe,medical,patient,transaction,lock,idempotent"
+    # 补丁半径双闸: 任一超限降级人工(SEMI)
+    max-diff-lines: 80
+    max-diff-files: 3
+
+  # ============ MR 发布(V2.2) ============
+  mr:
+    # GitLab v4 兼容 token(Codeup 同); 三项任一为空 -> 降级: 只推分支+贴仓库链接人工建 MR。
+    # token 放 application-local.yml 或环境变量, 不进版本库
+    api-token: ${AUTOFIX_MR_TOKEN:}
+    api-url: ${AUTOFIX_MR_API_URL:}
+    project-id: ${AUTOFIX_MR_PROJECT_ID:}
+    # MR 目标分支: 与团队发布分支规范(双基准对齐)一致
+    target-branch: b_merge
+
   # ============ 报告(V2.1) ============
   report:
     # 完整诊断报告双写至被治理工程 {repo}/.autofix/AF-xxx_修复报告.md,

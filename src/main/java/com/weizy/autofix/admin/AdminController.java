@@ -1,11 +1,21 @@
 package com.weizy.autofix.admin;
 
+import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.digest.DigestService;
 import com.weizy.autofix.exempt.ExemptScope;
 import com.weizy.autofix.exempt.ExemptionStore;
+import com.weizy.autofix.gitops.GitCommand;
 import com.weizy.autofix.ledger.FixRecordStore;
 import com.weizy.autofix.ledger.FixRecordStore.FixRecord;
+import com.weizy.autofix.ledger.FixRecordStore.PatchInfo;
+import com.weizy.autofix.ledger.PatternCaseStore;
 import com.weizy.autofix.ledger.ResolveStatus;
+import com.weizy.autofix.llm.LlmDiagnosis;
+import com.weizy.autofix.patch.WorktreeContext;
+import com.weizy.autofix.patch.WorktreeManager;
+import com.weizy.autofix.report.ReportWriter;
+import com.weizy.autofix.review.ReviewPipeline;
+import com.weizy.autofix.review.RoundResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -15,6 +25,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -45,6 +57,11 @@ public class AdminController {
     private final FixRecordStore ledger;
     private final ExemptionStore exemptions;
     private final DigestService digest;
+    private final AutoFixProperties props;
+    private final WorktreeManager worktrees;
+    private final ReviewPipeline reviewPipeline;
+    private final PatternCaseStore cases;
+    private final ReportWriter reportWriter;
 
     /**
      * 标记某个工单的解决状态。
@@ -244,6 +261,202 @@ public class AdminController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("chars", card.length());
         out.put("card", card);
+        return out;
+    }
+
+    // ==================== V2.2 补丁链路管理 ====================
+
+    /** 工单详情(台账全字段 + 补丁链路执行信息): 补丁卡片/报告的排查入口 */
+    @GetMapping("/{afNo}")
+    public Map<String, Object> detail(@PathVariable String afNo) {
+        Optional<FixRecord> rec = ledger.byAfNo(afNo);
+        if (rec.isEmpty()) {
+            return error("找不到工单 " + afNo, "提示", "先 GET /admin/ledger 看看有哪些");
+        }
+        FixRecord r = rec.get();
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("afNo", r.afNo());
+        m.put("service", r.service());
+        m.put("env", r.env());
+        m.put("exception", r.exception());
+        m.put("location", r.location());
+        m.put("anchorKey", r.anchorKey());
+        m.put("fingerprint", r.fingerprint());
+        m.put("status", r.status().name());
+        m.put("pushStatus", r.pushStatus());
+        m.put("hitCount", r.hitCount());
+        m.put("pushCount", r.pushCount());
+        m.put("firstSeen", r.firstSeen());
+        m.put("lastSeen", r.lastSeen());
+        m.put("rootCause", r.rootCause());
+        m.put("confidence", r.confidence());
+        m.put("note", r.note());
+        m.put("reportPath", r.reportPath());
+        m.put("patch", ledger.patchInfo(afNo).orElse(null));
+        return m;
+    }
+
+    /**
+     * 人工触发单轮 gate 重验: 对 worktree 里存留的补丁重跑一次 gate 链。
+     *
+     * 适用 gate 规则升级后复查存量补丁、或环境恢复(依赖装好了/测试能跑了)后
+     * 想再试一次的工单。前提是 full 模式工单(worktree 存活, fix 分支提交在里面);
+     * dry-run 工单的 worktree 已清理, 无从重验。
+     */
+    @PostMapping("/{afNo}/review")
+    public Map<String, Object> rerunReview(@PathVariable String afNo) {
+        Optional<FixRecord> rec = ledger.byAfNo(afNo);
+        if (rec.isEmpty()) {
+            return error("找不到工单 " + afNo, "提示", "先 GET /admin/ledger 看看有哪些");
+        }
+        FixRecord r = rec.get();
+        Optional<PatchInfo> pi = ledger.patchInfo(afNo);
+        if (pi.isEmpty() || !pi.get().patchAttempted()) {
+            return error("该工单未跑过补丁链路", "提示", "patch.mode 未开启或该工单未进链路");
+        }
+        String repoPathStr = props.getRepos().get(r.service());
+        if (repoPathStr == null) {
+            return error("仓库映射缺失: " + r.service(), "提示", "在 application.yml autofix.repos 补映射");
+        }
+        Path repoPath = Path.of(repoPathStr);
+        Path worktree = worktrees.worktreePath(r.service(), repoPath);
+        if (!Files.isDirectory(worktree)) {
+            return error("worktree 不存在(仅 full 模式成功路径保留)", "提示",
+                    "dry-run/失败路径已清理; 要继续修走 POST /admin/" + afNo + "/escalate?note=...");
+        }
+        // fix 分支单提交: HEAD~1..HEAD 就是补丁全文(gate 靠它定位涉及文件与测试类)
+        GitCommand.Out diff = GitCommand.run(worktree, 30, "diff", "HEAD~1", "HEAD");
+        String patchText = diff.ok() ? diff.stdout() : null;
+        if (patchText == null || patchText.isBlank()) {
+            return error("无法从 fix 分支提取补丁(git diff HEAD~1 HEAD 失败)", "stderr",
+                    diff.stderr() == null ? "" : diff.stderr());
+        }
+        // 诊断对象不可完整恢复(台账只存了置信度); 单轮验证不做 confidence 终判,
+        // 只为 WorktreeContext 结构完整而恢复, 判定权在看到 gate 结果的人
+        LlmDiagnosis d = new LlmDiagnosis();
+        d.setRootCause("(人工触发单轮重验, 原始诊断见报告)");
+        d.setConfidence(r.confidence());
+        WorktreeContext ctx = new WorktreeContext(afNo, r.service(), repoPath, worktree, patchText, d);
+        RoundResult result = reviewPipeline.verifyOnce(ctx);
+        // 报告追加(可回放纪律): 重验结论必须留痕在工单报告里
+        StringBuilder sb = new StringBuilder("\n## 人工重验(gate 单轮)\n\n- 结果: ")
+                .append(result.anyRedline() ? "REDLINE" : result.allPassed() ? "全绿" : "有失败").append('\n');
+        result.results().forEach((name, g) -> sb.append("- ").append(name)
+                .append(g.redline() ? " ⛔" : g.passed() ? " ✓" : " ✗").append(": ")
+                .append(String.join("; ", g.findings())).append('\n'));
+        reportWriter.appendSection(afNo, false, sb.toString());
+        log.info("工单 {} 人工重验: {}", afNo, result.summary());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("afNo", afNo);
+        out.put("branch", pi.get().branchName());
+        out.put("allPassed", result.allPassed());
+        out.put("anyRedline", result.anyRedline());
+        out.put("summary", result.summary());
+        out.put("findings", result.allFindings());
+        out.put("hint", result.allPassed() && !result.anyRedline()
+                ? "gate 全绿。是否合入 MR 由人判断(诊断置信度 " + r.confidence() + ")"
+                : "仍有失败。继续修走 POST /admin/" + afNo + "/escalate?note=...");
+        return out;
+    }
+
+    /**
+     * 标记 MR 已人工合入(V2.2 闭环终点): 台账记 merged_by + 工单标 RESOLVED。
+     * 合入人必须可追溯——回滚追责与 V2.3 免审准入的人工合入率统计都要用。
+     */
+    @PostMapping("/{afNo}/merged")
+    public Map<String, Object> merged(@PathVariable String afNo,
+                                      @RequestParam(name = "by") String by) {
+        if (by == null || by.isBlank()) {
+            return error("by 必填", "说明", "合入人要可追溯(回滚追责/免审准入统计的数据源)");
+        }
+        Optional<FixRecord> rec = ledger.byAfNo(afNo);
+        if (rec.isEmpty()) {
+            return error("找不到工单 " + afNo, "提示", "先 GET /admin/ledger 看看有哪些");
+        }
+        boolean mergedOk = ledger.markMerged(afNo, by.trim());
+        boolean statusOk = ledger.markStatus(rec.get().fingerprint(), ResolveStatus.RESOLVED,
+                "自动修复 MR 已合入(合入人: " + by.trim() + ")");
+        log.info("工单 {} 标记合入(by={})", afNo, by);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("afNo", afNo);
+        out.put("mergedBy", by.trim());
+        out.put("ledgerMarked", mergedOk);
+        out.put("statusResolved", statusOk);
+        return out;
+    }
+
+    /**
+     * 降级人工(V2.2): REVIEW_FAILED/ABORTED 的工单, 人决定接手自己修。
+     * note 必填——降级原因必须可追溯, 否则半年后无法回答"这条为什么没走自动修复"。
+     */
+    @PostMapping("/{afNo}/escalate")
+    public Map<String, Object> escalate(@PathVariable String afNo,
+                                        @RequestParam(name = "note") String note) {
+        if (note == null || note.isBlank()) {
+            return error("note 必填", "说明", "降级原因必须可追溯(方案 V2.2); 例: 修订空转, 根因涉及契约变更");
+        }
+        Optional<FixRecord> rec = ledger.byAfNo(afNo);
+        if (rec.isEmpty()) {
+            return error("找不到工单 " + afNo, "提示", "先 GET /admin/ledger 看看有哪些");
+        }
+        boolean ok = ledger.markStatus(rec.get().fingerprint(), ResolveStatus.FIXING, "人工接手: " + note.trim());
+        log.info("工单 {} 降级人工: {}", afNo, note);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("afNo", afNo);
+        out.put("fingerprint", rec.get().fingerprint());
+        out.put("marked", ok);
+        out.put("status", "FIXING");
+        out.put("note", note.trim());
+        return out;
+    }
+
+    /**
+     * 标记回滚(V2.2): 自动修复 MR 被 revert 后的闭环动作, 一步做三件事:
+     * 台账 reverted=1(挂 revert-of 链) + 案例转 ROLLED_BACK(成熟度回滚率+1)
+     * + 状态回 OPEN(问题仍在, 退避到期重新提醒人工修)。
+     *
+     * revert-of: 若本次回滚连带 revert 了另一条自动修复, 填那个 af_no,
+     * 防"回滚动作再触发新工单"形成自动修复死循环。
+     */
+    @PostMapping("/{afNo}/reverted")
+    public Map<String, Object> reverted(@PathVariable String afNo,
+                                        @RequestParam(name = "note", required = false) String note,
+                                        @RequestParam(name = "revert-of", required = false) String revertOf) {
+        Optional<FixRecord> rec = ledger.byAfNo(afNo);
+        if (rec.isEmpty()) {
+            return error("找不到工单 " + afNo, "提示", "先 GET /admin/ledger 看看有哪些");
+        }
+        boolean ledgerOk = ledger.markReverted(afNo, revertOf);
+        boolean caseOk = cases.markRolledBack(afNo);
+        boolean statusOk = ledger.markStatus(rec.get().fingerprint(), ResolveStatus.OPEN,
+                "自动修复被回滚" + (note == null || note.isBlank() ? "" : ": " + note.trim()));
+        log.info("工单 {} 标记回滚(案例 ROLLED_BACK={}, 状态回 OPEN={})", afNo, caseOk, statusOk);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("afNo", afNo);
+        out.put("ledgerMarked", ledgerOk);
+        out.put("caseMarked", caseOk);
+        out.put("statusReopened", statusOk);
+        if (revertOf != null && !revertOf.isBlank()) {
+            out.put("revertOf", revertOf.trim());
+        }
+        return out;
+    }
+
+    /** 模式成熟度(案例数/回滚率): V2.3 免审准入的数据源, 日报成熟度分节的同口径 */
+    @GetMapping("/pattern-stats")
+    public Map<String, Object> patternStats() {
+        List<Map<String, Object>> rows = new ArrayList<>();
+        for (PatternCaseStore.CaseStat s : cases.statsAll()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("patternKey", s.patternKey());
+            m.put("total", s.total());
+            m.put("rolledBack", s.rolled());
+            m.put("rollbackRate", String.format(Locale.ROOT, "%.0f%%", s.rollbackRate() * 100));
+            rows.add(m);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("count", rows.size());
+        out.put("patterns", rows);
         return out;
     }
 
