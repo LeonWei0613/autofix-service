@@ -155,7 +155,7 @@ public class PatchFlow {
         String outcome;
         String note = published.reason();
         if (published.branchesReady() && published.mergeBranch() != null) {
-            MrPublisher.MrResult mr = mrPublisher.create(afNo, repoPath, published.mergeBranch(), title);
+            MrPublisher.MrResult mr = mrPublisher.create(afNo, service, repoPath, published.mergeBranch(), title);
             mrUrl = mr.url();
             outcome = mr.outcome().equals("MR_CREATED") ? "MR_CREATED" : "MR_FALLBACK";
             if (!mr.outcome().equals("MR_CREATED") && note == null) {

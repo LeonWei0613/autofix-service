@@ -288,12 +288,14 @@ public class AutoFixProperties {
     /** MR 发布(V2.2): 无 API 凭证时降级为 push 分支 + 卡片贴链接 */
     @Data
     public static class Mr {
-        /** GitLab 兼容 API token(Codeup 兼容); 空=降级 MR_FALLBACK */
+        /** 云效个人访问令牌(pt- 开头); 空=降级 MR_FALLBACK */
         private String apiToken = "";
-        /** API 基址, 如 https://codeup.aliyun.com/api/v4 */
-        private String apiUrl = "";
-        /** 项目 ID 或 namespace%2Fname 编码路径 */
-        private String projectId = "";
+        /** 云效 OpenAPI 服务接入点(中心版统一: https://openapi-rdc.aliyuncs.com) */
+        private String apiUrl = "https://openapi-rdc.aliyuncs.com";
+        /** 中心版组织 ID(path 必填) */
+        private String organizationId = "";
+        /** 服务 -> 代码库数字 ID; 未映射的服务走 fallback(贴链接人工建) */
+        private Map<String, String> projectIds = new LinkedHashMap<>();
         /** MR 目标分支(默认 b_merge, 与团队发布分支规范一致) */
         private String targetBranch = "b_merge";
     }

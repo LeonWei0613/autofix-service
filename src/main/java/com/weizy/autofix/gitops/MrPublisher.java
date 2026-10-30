@@ -15,9 +15,12 @@ import java.time.Duration;
 /**
  * MR 发布(V2.2): 目标恒为 b_merge, 源 merge/AF-{afNo}。
  *
- * 无 API 凭证时降级 MR_FALLBACK: 分支已推, 返回从远端 URL 推导的仓库链接
+ * 云效 Codeup 走 OpenAPI(oapi v1)而非 GitLab 兼容层——实测 codeup.aliyun.com/api/v4
+ * 会 302 跳登录, 中心版统一接入点 openapi-rdc.aliyuncs.com + x-yunxiao-token 头(pt-令牌)。
+ * repositoryId 按服务映射(project-ids), 未映射服务降级。
+ *
+ * 无凭证/未映射时降级 MR_FALLBACK: 分支已推, 返回从远端 URL 推导的仓库链接
  * (人工点开建 MR)——"没有 token"不该让已经完成 90% 的自动修复停在最后一步。
- * Codeup 兼容 GitLab v4 API, 同一份实现两处可用。
  */
 @Slf4j
 @Component
@@ -31,36 +34,50 @@ public class MrPublisher {
     }
 
     /**
+     * @param service 错误所属服务(logstore 名), 用于查 project-ids 映射
      * @return outcome: MR_CREATED(带 url) / MR_FALLBACK(带人工入口链接) / API_FAILED
      */
-    public MrResult create(String afNo, Path repoPath, String mergeBranch, String title) {
+    public MrResult create(String afNo, String service, Path repoPath, String mergeBranch, String title) {
         var mr = props.getMr();
+        String projectId = mr.getProjectIds().get(service);
         if (mr.getApiToken() == null || mr.getApiToken().isBlank()
-                || mr.getApiUrl() == null || mr.getApiUrl().isBlank()
-                || mr.getProjectId() == null || mr.getProjectId().isBlank()) {
+                || mr.getOrganizationId() == null || mr.getOrganizationId().isBlank()
+                || projectId == null || projectId.isBlank()) {
             return fallback(afNo, repoPath, mergeBranch);
         }
         try {
-            // form 编码: title 可能含中文/换行, 手拼 URL 会翻车
-            String form = "source_branch=" + enc(mergeBranch)
-                    + "&target_branch=" + enc(mr.getTargetBranch())
-                    + "&title=" + enc("fix: " + (title == null ? afNo : title) + " (" + afNo + ")")
-                    + "&remove_source_branch=false";
+            // body 用 Jackson 拼: title 含中文/引号, 手拼 JSON 会转义翻车(同 form 编码教训)
+            String body = com.fasterxml.jackson.databind.json.JsonMapper.builder().build()
+                    .writeValueAsString(java.util.Map.of(
+                            "sourceBranch", mergeBranch,
+                            "targetBranch", mr.getTargetBranch(),
+                            "sourceProjectId", Long.parseLong(projectId),
+                            "targetProjectId", Long.parseLong(projectId),
+                            "title", "fix: " + (title == null ? afNo : title) + " (" + afNo + ")",
+                            "description", "AutoFix " + afNo + " 自动修复(半自动闭环: 人工合入后"
+                                    + " POST /admin/" + afNo + "/merged 闭环台账)"));
+            String url = mr.getApiUrl().replaceAll("/+$", "")
+                    + "/oapi/v1/codeup/organizations/" + mr.getOrganizationId()
+                    + "/repositories/" + projectId + "/changeRequests";
             HttpRequest req = HttpRequest.newBuilder()
-                    .uri(URI.create(mr.getApiUrl().replaceAll("/+$", "")
-                            + "/projects/" + enc(mr.getProjectId()) + "/merge_requests"))
+                    .uri(URI.create(url))
                     .timeout(Duration.ofSeconds(30))
-                    .header("PRIVATE-TOKEN", mr.getApiToken())
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
+                    .header("x-yunxiao-token", mr.getApiToken())
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
                     .build();
             HttpResponse<String> resp = client().send(req, HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() / 100 == 2) {
-                String url = com.fasterxml.jackson.databind.json.JsonMapper
-                        .builder().build().readTree(resp.body()).path("web_url").asText("");
-                if (!url.isBlank()) {
-                    log.info("[{}] MR 已创建: {}", afNo, url);
-                    return new MrResult("MR_CREATED", url);
+                var node = com.fasterxml.jackson.databind.json.JsonMapper
+                        .builder().build().readTree(resp.body());
+                // detailUrl 精确到 MR 页; 旧字段 webUrl 兕底
+                String u = node.path("detailUrl").asText("");
+                if (u.isBlank()) {
+                    u = node.path("webUrl").asText("");
+                }
+                if (!u.isBlank()) {
+                    log.info("[{}] MR 已创建: {}", afNo, u);
+                    return new MrResult("MR_CREATED", u);
                 }
             }
             log.error("[{}] MR API 返回异常 HTTP {}: {}", afNo, resp.statusCode(),
@@ -75,10 +92,9 @@ public class MrPublisher {
     private MrResult fallback(String afNo, Path repoPath, String mergeBranch) {
         String url = repoWebUrl(repoPath);
         String link = url == null
-                ? "(未配置 mr.api-token; 分支 " + mergeBranch + " 已推, 请在仓库平台手工建 MR 到 b_merge)"
-                : url + "/-/merge_requests/new?merge_request[source_branch]=" + enc(mergeBranch)
-                + "&merge_request[target_branch]=" + enc(props.getMr().getTargetBranch());
-        log.info("[{}] 无 MR API 凭证, 降级贴链接: {}", afNo, link);
+                ? "(未配置 mr 凭证或服务未映射 project-ids; 分支 " + mergeBranch + " 已推, 请在仓库平台手工建 MR 到 b_merge)"
+                : url + "/change/list";
+        log.info("[{}] 无 MR API 凭证/未映射, 降级贴链接: {}", afNo, link);
         return new MrResult("MR_FALLBACK", link);
     }
 
@@ -105,10 +121,6 @@ public class MrPublisher {
 
     private static String stripGitSuffix(String s) {
         return s.endsWith(".git") ? s.substring(0, s.length() - 4) : s;
-    }
-
-    private static String enc(String s) {
-        return java.net.URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 
     private HttpClient client() {

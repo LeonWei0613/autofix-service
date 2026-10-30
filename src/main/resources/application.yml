@@ -209,11 +209,19 @@ autofix:
 
   # ============ MR 发布(V2.2) ============
   mr:
-    # GitLab v4 兼容 token(Codeup 同); 三项任一为空 -> 降级: 只推分支+贴仓库链接人工建 MR。
-    # token 放 application-local.yml 或环境变量, 不进版本库
+    # 云效 Codeup OpenAPI(oapi v1): 中心版统一接入点 openapi-rdc.aliyuncs.com。
+    # 实测 codeup.aliyun.com/api/v4(GitLab 兼容层) 302 跳登录, 不可用。
+    # 鉴权头 x-yunxiao-token(个人访问令牌 pt- 开头), token 放 local.yml/环境变量不进版本库。
+    # 凭证/组织 ID/服务映射任一缺失 -> 降级: 只推分支+贴仓库链接人工建 MR。
     api-token: ${AUTOFIX_MR_TOKEN:}
-    api-url: ${AUTOFIX_MR_API_URL:}
-    project-id: ${AUTOFIX_MR_PROJECT_ID:}
+    # 中心版组织 ID(660.../xiaoluyy_com 路径首段), 放 local.yml 或环境变量
+    organization-id: ${AUTOFIX_MR_ORG_ID:}
+    # 服务 -> 代码库数字 ID(oapi changeRequests 需要); 未映射服务走降级
+    project-ids:
+      cloudonlineapi: "5343024"
+      cloudmanageapi: "5343018"
+      cloudframeworkapi: "5343009"
+      cloudreportapi: "5343013"
     # MR 目标分支: 与团队发布分支规范(双基准对齐)一致
     target-branch: b_merge
 
