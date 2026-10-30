@@ -19,7 +19,7 @@ autofix:
     # 第一期范围(2026-10-20 定): cloud 系 + order-service + passport-service + data-service。
     # 实测近 24h 真实 ERROR: order-service 6153 / passport-service 约30 / cloudonlineapi 1 / data-service 0。
     # appserver(4451/24h)按决策不进第一期: 历史遗留问题多, 等模式跑通后再扩。
-    logstores: cloudonlineapi,order-service,passport-service,data-service
+    logstores: cloudonlineapi,cloudmanageapi,cloudframeworkapi,cloudreportapi,order-service,passport-service,data-service
     # passport-service: " ERROR " 短语命中 2979/24h 里 99% 是 WARN(login error 等业务提示),
     #   靠 SlsErrorPuller.parse() 的级别二次校验挡掉, 实际入台账的只有个位数。
     # data-service: 日志 pattern 与其它服务不同(无 [文件:行号] 段), 当前 parse() 解析不了;
@@ -49,6 +49,7 @@ autofix:
     cloudonlineapi: /Users/weizy/IdeaProjects/cloudonlineapi
     cloudframeworkapi: /Users/weizy/IdeaProjects/cloudframeworkapi
     cloudmanageapi: /Users/weizy/IdeaProjects/cloudmanageapi
+    cloudreportapi: /Users/weizy/IdeaProjects/cloudreportapi
     order-service: /Users/weizy/IdeaProjects/order_service
     # logstore 名带连字符、目录带下划线; key 必须与 logstore 名一致(按 logstore 名反查 repos)
     passport-service: /Users/weizy/IdeaProjects/passport_service
