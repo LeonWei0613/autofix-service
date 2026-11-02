@@ -75,7 +75,8 @@ public class AutoFixProperties {
     public static class Llm {
         private String baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1";
         private String apiKey = "";
-        private String model = "qwen-max";
+        /** 代码兜底默认模型(配置缺字段时回落); 主用模型以 application*.yml 的 llm.model 为准 */
+        private String model = "qwen3.8-2.4t-a95b";
         private int timeoutSeconds = 120;
         /** 喂给 LLM 的代码上下文总字符上限, 防止 token 超限 */
         private int maxInputChars = 18000;
