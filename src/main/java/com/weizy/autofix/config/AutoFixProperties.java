@@ -33,6 +33,7 @@ public class AutoFixProperties {
     private Patch patch = new Patch();
     private Grading grading = new Grading();
     private Mr mr = new Mr();
+    private Transiency transiency = new Transiency();
 
     /** logstore -> 本地仓库路径, 代码上下文源(只读) */
     private Map<String, String> repos = new LinkedHashMap<>();
@@ -64,6 +65,26 @@ public class AutoFixProperties {
         private String ipFilters = "";
         /** 环境标签(展示用), 如 生产/预发; 空则只显示机器 IP。网段语义由配置决定, 不写死在代码里 */
         private String label = "";
+    }
+
+    @Data
+    public static class Transiency {
+        /**
+         * 总开关(回滚用): false 时判定恒不疑似、观察态不复查, 完全恢复现状链路。
+         * 机制自身的风险不是误拦(升级路径兜底)而是口径变化, 留一个一键退出的口。
+         */
+        private boolean enabled = true;
+        /**
+         * 观察窗(分钟) = 调度周期 30min + 余量: 到期复查时下一轮拉取窗口必然已覆盖
+         * 观察行的 last_seen 之后, 复现会被 bump 记到, 未复现则可安全归档。
+         */
+        private int observeMinutes = 35;
+        /**
+         * 疑似判定的事件 span 上限(分钟): 发版是分钟级事件, 真业务错误随流量零散分布。
+         * 分水岭是短命聚集 vs 持续复现, 不是异常类型(同类型持续 226 分钟的 AF-20261022-732
+         * 是真故障, 必须推)。
+         */
+        private int spanMinutes = 10;
     }
 
     @Data

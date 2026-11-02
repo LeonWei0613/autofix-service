@@ -26,6 +26,17 @@ import java.util.Set;
 @Component
 public class FixRecordStore {
 
+    /**
+     * 观察态标记(延迟确认机制): 出现在 note 列。前缀式约定 ——
+     * 写入方固定本常量, 查询方用 LIKE 'observe=transient%' 兼容后缀变体(如归档后追加文字)。
+     */
+    public static final String NOTE_OBSERVE = "observe=transient";
+
+    /** note 是否为观察态标记(前缀匹配) */
+    public static boolean isObservation(String note) {
+        return note != null && note.startsWith(NOTE_OBSERVE);
+    }
+
     private final LedgerDb db;
 
     public FixRecordStore(LedgerDb db) {
@@ -57,14 +68,14 @@ public class FixRecordStore {
     /** 全局统计(按指纹当前状态去重后计数) */
     public record Stats(int open, int fixing, int silent, int resolved,
                         int ignored, int wontfix, int exempted, int recurred, int archived,
-                        int validBugs, int falsePositives, long totalHits) {
+                        int transientCount, int validBugs, int falsePositives, long totalHits) {
 
         public int unresolved() {
             return open + fixing + recurred;
         }
 
         public int closed() {
-            return resolved + ignored + wontfix + exempted + archived;
+            return resolved + ignored + wontfix + exempted + archived + transientCount;
         }
 
         /** 误报率 = 误报 / (有效bug + 误报)。豁免不进分母: 它是判对了但不可动 */
@@ -204,10 +215,31 @@ public class FixRecordStore {
     public void insert(String afNo, FingerprintAggregator.AggregatedError agg,
                        Optional<LlmDiagnosis> diagnosis, boolean pushed, String reportPath,
                        ResolveStatus resolveStatus, int pushCount, long nextRemindAt) {
+        insertRow(afNo, agg, diagnosis, pushed, reportPath, resolveStatus, pushCount, nextRemindAt, null);
+    }
+
+    /**
+     * 进观察态(延迟确认): 复用 SILENT 语义 + note=observe=transient 标记 + next_remind_at 承载观察窗。
+     * 不诊断不推送不写报告 —— 发版噪声连 LLM 都不该跑。
+     * push_count 存 1 是口径兼容(读侧 Math.max(1,..) 强制最小 1): 观察行从未提醒,
+     * 升级后首推会被记为第 2 次, 轻微失真但避免为它单开一套计数语义。
+     */
+    public void insertObservation(String afNo, FingerprintAggregator.AggregatedError agg,
+                                  long observeUntilSec) {
+        insertRow(afNo, agg, Optional.empty(), false, null,
+                ResolveStatus.SILENT, 1, observeUntilSec, NOTE_OBSERVE);
+    }
+
+    /**
+     * 观察行写入后的行数落库核心(推送行 note 为 null, 观察行 note 为 observe=transient)。
+     */
+    private void insertRow(String afNo, FingerprintAggregator.AggregatedError agg,
+                           Optional<LlmDiagnosis> diagnosis, boolean pushed, String reportPath,
+                           ResolveStatus resolveStatus, int pushCount, long nextRemindAt, String note) {
         String sql = "INSERT INTO fix_record (af_no, fingerprint, service, env, exception, location, anchor_key," +
                 " hit_count, first_seen, last_seen, root_cause, confidence, report_path," +
-                " push_status, resolve_status, push_count, next_remind_at, resolved_at," +
-                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+                " push_status, resolve_status, push_count, next_remind_at, resolved_at, note," +
+                " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
         long now = System.currentTimeMillis() / 1000;
         try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
             var e = agg.getLast();
@@ -229,8 +261,9 @@ public class FixRecordStore {
             ps.setInt(16, pushCount);
             ps.setLong(17, nextRemindAt);
             ps.setLong(18, resolveStatus == ResolveStatus.RESOLVED ? now : 0);
-            ps.setLong(19, now);
+            ps.setString(19, note);
             ps.setLong(20, now);
+            ps.setLong(21, now);
             ps.executeUpdate();
         } catch (Exception ex) {
             // 不能吃掉异常: 台账是降噪去重的唯一依据, 写失败必须让上游知道(否则下一轮重推)
@@ -393,6 +426,53 @@ public class FixRecordStore {
     }
 
     /**
+     * 观察态到期记录(供每轮开头的主动复查 —— 不依赖错误再现触发, 未再现的观察态才不会永远挂着)。
+     * 只取各指纹最新行: 观察行必然是该指纹当前行(后续任何写入都会改变其状态或产生新行)。
+     */
+    public List<FixRecord> dueObservations(long nowSec) {
+        String sql = "SELECT * FROM fix_record WHERE rowid IN " +
+                "(SELECT MAX(rowid) FROM fix_record GROUP BY fingerprint)" +
+                " AND resolve_status='SILENT' AND note LIKE ? AND COALESCE(next_remind_at,0) <= ?";
+        List<FixRecord> out = new ArrayList<>();
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, NOTE_OBSERVE + "%");
+            ps.setLong(2, nowSec);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    out.add(read(rs));
+                }
+            }
+        } catch (Exception ex) {
+            log.error("观察态扫描失败: {}", ex.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 观察窗内归零 → 发版窗口瞬时错误归档: resolve_status=TRANSIENT(与 EXEMPTED 同级,
+     * 不计有效 bug)。root_cause 记归档原因, 让台账上这条无诊断记录的行有可读的解释。
+     *
+     * WHERE 限定观察行(幂等): 复查与人工双写不会覆盖, 普通自动静默的 SILENT 行也不会被误动。
+     */
+    public boolean markTransient(String afNo, String rootCauseNote) {
+        String sql = "UPDATE fix_record SET resolve_status='TRANSIENT', root_cause=?, " +
+                "note=note || ' 已归档', resolved_at=?, updated_at=? " +
+                "WHERE af_no=? AND resolve_status='SILENT' AND note LIKE ?";
+        long now = System.currentTimeMillis() / 1000;
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, rootCauseNote);
+            ps.setLong(2, now);
+            ps.setLong(3, now);
+            ps.setString(4, afNo);
+            ps.setString(5, NOTE_OBSERVE + "%");
+            return ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("瞬时归档失败 {}: {}", afNo, ex.getMessage());
+            return false;
+        }
+    }
+
+    /**
      * 人工/自动改状态(作用于该指纹的最新一行)。
      *
      * @return 是否真的改到了行(false 说明指纹不存在, 调用方应报"找不到工单")
@@ -416,21 +496,30 @@ public class FixRecordStore {
         }
     }
 
-    /** 按工单号改状态(接口层用 af_no 定位更直观, 内部转成指纹) */
+    /**
+     * 按工单号改状态(接口层用 af_no 定位更直观, 内部转成指纹)。
+     *
+     * 必须先读完 fingerprint 关掉外层连接再调 markStatus —— 曾经在 ResultSet 未关闭的
+     * try 块内嵌套调用, 外层连接持有 SQLite 读锁, 内层 UPDATE 拿不到写锁,
+     * busy_timeout 超时后抛 SQLITE_BUSY, 表现为每次按工单号改状态都失败(实测暴露)。
+     */
     public boolean markStatusByAfNo(String afNo, ResolveStatus status, String note) {
-        String sql = "SELECT fingerprint FROM fix_record WHERE af_no=? LIMIT 1";
-        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+        String fingerprint = null;
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(
+                "SELECT fingerprint FROM fix_record WHERE af_no=? LIMIT 1")) {
+            // 绑定不能省: 重构时曾把 setString 挤出 try-with-resources 的资源声明,
+            // 参数未绑定 → WHERE af_no=NULL 永假 → 每次都静默 false(无异常无日志, 极难发现)
             ps.setString(1, afNo);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return false;
+                if (rs.next()) {
+                    fingerprint = rs.getString(1);
                 }
-                return markStatus(rs.getString(1), status, note);
             }
         } catch (Exception ex) {
             log.error("按工单号改状态失败 {}: {}", afNo, ex.getMessage());
             return false;
         }
+        return fingerprint != null && markStatus(fingerprint, status, note);
     }
 
     /**
@@ -506,6 +595,7 @@ public class FixRecordStore {
     public Stats stats() {
         int open = 0, fixing = 0, silent = 0, resolved = 0, ignored = 0, wontfix = 0, exempted = 0, recurred = 0;
         int archived = 0;
+        int transientCount = 0;
         int valid = 0, fp = 0;
         long hits = 0;
         for (FixRecord r : currentSnapshot()) {
@@ -525,10 +615,11 @@ public class FixRecordStore {
                 case EXEMPTED -> exempted++;
                 case RECURRED -> recurred++;
                 case ARCHIVED -> archived++;
+                case TRANSIENT -> transientCount++;
             }
         }
         return new Stats(open, fixing, silent, resolved, ignored, wontfix, exempted, recurred,
-                archived, valid, fp, hits);
+                archived, transientCount, valid, fp, hits);
     }
 
     private FixRecord read(ResultSet rs) throws Exception {

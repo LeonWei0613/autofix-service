@@ -143,6 +143,17 @@ autofix:
     #     pattern: "t_legacy_herb_price"
     #     reason: "历史价格表结构不可改, 唯一键冲突由业务侧接受"
 
+  # ============ 延迟确认(发版窗口瞬时错误) ============
+  # 方案: docs/【需求】发版窗口瞬时错误延迟确认机制.md
+  transiency:
+    enabled: true
+    # 观察窗(分钟) = 调度周期 30min + 余量: 疑似瞬时不推不诊断, 到期复查,
+    # 归零则 TRANSIENT 归档(不计有效 bug), 持续则升级正常链路(零漏报上限)
+    observe-minutes: 35
+    # 疑似判定 span 上限(分钟): 分水岭是短命聚集 vs 持续复现, 不是异常类型
+    # (同类型持续 226 分钟的 AF-20261022-732 是真故障, 必须推)
+    span-minutes: 10
+
   # ============ 解决状态自动推进 ============
   status:
     auto-detect-enabled: true

@@ -20,6 +20,11 @@ import java.util.Locale;
  *                       └──退避到期仍复现──> 重推, 停留 OPEN(push_count++)
  *
  *   RESOLVED / IGNORED / WONTFIX / EXEMPTED ──又复现──> RECURRED(立即重推, 卡片标"复发")
+ *
+ *   (新疑似瞬时) ──延迟确认──> SILENT[observe=transient] ──观察窗内归零──> TRANSIENT(发版噪声归档)
+ *                                     │
+ *                                     └──观察期内再現──> OPEN(升级正常链路, 下轮推送)
+ *   TRANSIENT 后又出现(再发版) ──> 重新进观察态(不重推: 发版是周期性事件, 每次都短命)
  * </pre>
  */
 public enum ResolveStatus {
@@ -49,7 +54,16 @@ public enum ResolveStatus {
      * 把日报名额全占满, 而人对着它们什么也做不了(标状态也没用, 新事件走的是新行)。
      * 不直接删行是为了保留 af_no 与报告文件的对应关系(历史证据不能丢)。
      */
-    ARCHIVED;
+    ARCHIVED,
+    /**
+     * 发版窗口瞬时错误: 延迟确认机制判定归档(连接/加载/超时类 × 短命聚集, 观察窗内归零)。
+     *
+     * 与 EXEMPTED 同级不计有效 bug(它不是代码缺陷, 是发版时序), 但不进 terminal:
+     * 复现意味着又发了一次版, 正确动作是重新观察(大概率又短命), 而不是按复发立即重推
+     * —— 否则每次发版都会为同一位置刷一张"复发"卡片, 延迟确认就白做了。
+     * 实际拦截由 AutoFixPipeline 的观察分支负责(疑似命中 + 前状态为 TRANSIENT → 重新观察)。
+     */
+    TRANSIENT;
 
     /** 是否允许按退避序列提醒(其余状态一律静默) */
     public boolean remindable() {
@@ -78,12 +92,12 @@ public enum ResolveStatus {
      * "待修问题数", 否则治理率永远上不去, 且豁免会让误报率失真。
      */
     public boolean countsAsValidBug() {
-        return this != IGNORED && this != EXEMPTED && this != ARCHIVED;
+        return this != IGNORED && this != EXEMPTED && this != ARCHIVED && this != TRANSIENT;
     }
 
     /** 是否已关闭(不再占用注意力)。ARCHIVED 不是 terminal 但同样不该再被关注 */
     public boolean closed() {
-        return terminal() || this == ARCHIVED;
+        return terminal() || this == ARCHIVED || this == TRANSIENT;
     }
 
     /** 容错解析: 空值/未知值一律回落 OPEN, 不因脏数据让整轮统计崩掉 */

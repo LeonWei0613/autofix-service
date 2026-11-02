@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.weizy.autofix.card.CardBuilder;
 import com.weizy.autofix.card.DingTalkCardSender;
 import com.weizy.autofix.config.AutoFixProperties;
+import com.weizy.autofix.detect.TransiencyDetector;
 import com.weizy.autofix.context.CodeContext;
 import com.weizy.autofix.context.CodeContextProvider;
 import com.weizy.autofix.exempt.ExemptionStore;
@@ -33,10 +34,10 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * 主流水线: 拉取 -> 指纹聚合 -> 豁免拦截 -> 状态感知退避 -> 代码上下文 -> LLM 诊断
- * -> 卡片推送 -> 报告/台账。
+ * 主流水线: 拉取 -> 指纹聚合 -> 豁免拦截 -> 延迟确认(发版瞬时观察) -> 状态感知退避
+ * -> 代码上下文 -> LLM 诊断 -> 卡片推送 -> 报告/台账。
  *
- * 两个降噪环节的顺序是有讲究的: 豁免与退避都必须在建上下文、调 LLM **之前**,
+ * 三个降噪环节的顺序是有讲究的: 豁免/观察/退避都必须在建上下文、调 LLM **之前**,
  * 否则“不推送”只是省了卡片, 最贵的 git 读文件与模型调用照样跑了一遍。
  *
  * 全部处理成功后才推进游标; 单条失败不影响其他条目。
@@ -58,6 +59,7 @@ public class AutoFixPipeline {
     private final ExemptionStore exemptions;
     private final PatternMatcher patternMatcher;
     private final PatchFlow patchFlow;
+    private final TransiencyDetector transiency;
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -103,11 +105,15 @@ public class AutoFixPipeline {
             int mrCreated = 0;
             int reviewFailed = 0;
             int patchAborted = 0;
+            int observed = 0;
             int patchBudget = props.getPatch().getMaxPerRun();
             // 规则 -> 命中事件数: 汇总卡与 /run/now 靠它回答"哪条豁免规则吞得最多"
             Map<String, Integer> exemptByRule = new LinkedHashMap<>();
             List<String> failedItems = new ArrayList<>();
             List<String> dryRunReports = new ArrayList<>();
+            // 观察态到期复查(事件处理之前): 归零的归档 TRANSIENT, 再现的升级正常链路。
+            // 主动扫描而非等再现触发 —— 未再现的观察态才不会永远挂在台账里
+            Map<String, Integer> transiencyReview = dryRun ? Map.of() : reviewDueObservations();
             for (FingerprintAggregator.AggregatedError agg : aggs) {
                 try {
                     Result r = processOne(agg, dryRun, patchBudget);
@@ -128,6 +134,7 @@ public class AutoFixPipeline {
                     switch (r.outcome()) {
                         case PUSHED -> pushed++;
                         case DEDUPED -> deduped++;
+                        case OBSERVED -> observed++;
                         case EXEMPTED -> {
                             exempted++;
                             exemptedEvents += agg.getCount();
@@ -160,6 +167,12 @@ public class AutoFixPipeline {
             summary.put("deduped", deduped);
             summary.put("exempted", exempted);
             summary.put("failed", failed);
+            if (observed > 0) {
+                summary.put("observed", observed);
+            }
+            if (!transiencyReview.isEmpty()) {
+                summary.put("transiencyReview", transiencyReview);
+            }
             if (patternMatched > 0) {
                 summary.put("patternMatched", patternMatched);
             }
@@ -212,7 +225,7 @@ public class AutoFixPipeline {
         }
     }
 
-    enum Outcome {PUSHED, DEDUPED, EXEMPTED, DRY_RUN}
+    enum Outcome {PUSHED, DEDUPED, EXEMPTED, DRY_RUN, OBSERVED}
 
     /**
      * 推送决策。把"要不要推"与"推完是什么状态"一次算完,
@@ -239,9 +252,47 @@ public class AutoFixPipeline {
             return new Result(Outcome.EXEMPTED, null, rule.label(), null, null);
         }
 
+        // ①.5 延迟确认(发版窗口瞬时错误)。豁免之后的第二个降噪门, 在退避/上下文/LLM 之前
+        // —— 发版噪声连诊断都不该跑(首夜 4 条噪声各烧一次 LLM, 换来的是无意义的连接分析)。
+        // 只拦新疑似/观察中/已归档瞬时; OPEN/FIXING/终态不被吞(人工已关注的问题不重判)
+        Optional<FixRecordStore.FixRecord> prev = dryRun ? Optional.empty()
+                : ledger.latestByFingerprint(agg.getFingerprint());
+        TransiencyDetector.Verdict tv = transiency.verdict(agg);
+        if (tv.suspected()) {
+            if (dryRun) {
+                // 试跑不拦截(要验证完整链路), 但判定照跑留痕: 能从日志看出“实跑会不会进观察态”
+                log.info("[dry-run][{}] 疑似发版瞬时(置信{}), 实跑将进观察态不推送",
+                        agg.getFingerprint(), tv.confidence());
+            } else if (prev.isEmpty() || prev.get().status() == ResolveStatus.TRANSIENT) {
+                // 新疑似, 或已归档瞬时又再现(=又发了一次版): 进观察态, 观察窗后复查定去留。
+                // TRANSIENT 复现不重推而是重新观察 —— 发版是周期性事件, 每次都短命
+                String afNo = nextFreeAfNo();
+                ledger.insertObservation(afNo, agg,
+                        System.currentTimeMillis() / 1000
+                                + props.getTransiency().getObserveMinutes() * 60L);
+                log.info("[{}] 疑似发版瞬时(置信{}), 进观察态 {} 分钟: {} · span={}秒 · 本轮 {} 次",
+                        afNo, tv.confidence(), props.getTransiency().getObserveMinutes(),
+                        agg.getLast().location(), agg.getLastSeen() - agg.getFirstSeen(), agg.getCount());
+                return new Result(Outcome.OBSERVED, null,
+                        "疑似发版瞬时(观察中, 置信" + tv.confidence() + ")", null, null);
+            } else if (prev.get().status() == ResolveStatus.SILENT
+                    && FixRecordStore.isObservation(prev.get().note())) {
+                // 观察期内再现 → 疑似被推翻, 升级正常链路: 转 OPEN + 累计。
+                // 观察行的 next_remind_at(入观察+35min)此时即退避, 到期后正常推送
+                ledger.bump(agg.getFingerprint(), agg.getCount(), agg.getLastSeen());
+                ledger.markStatus(agg.getFingerprint(), ResolveStatus.OPEN,
+                        "观察期内再现, 疑似瞬时被推翻");
+                log.info("[{}] 观察期内再现, 已升级正常链路(累计 {} 次)",
+                        agg.getFingerprint(), agg.getCount());
+                return new Result(Outcome.DEDUPED, null, "观察期再现, 已升级", null, null);
+            }
+            // 其余 prev 状态(OPEN/FIXING/终态): 不拦截, 走正常链路 ——
+            // 人工已关注的工单不能被观察态吞掉, 终态复现走既有复发逻辑(立即重推)
+        }
+
         // ② 状态感知退避。试跑绕开: 否则验证时历史指纹全被挡下, 什么都看不到
         Decision d = dryRun ? new Decision(true, ResolveStatus.OPEN, 1, "试跑")
-                : decide(ledger.latestByFingerprint(agg.getFingerprint()));
+                : decide(prev);
         if (!d.push()) {
             if (!dryRun) {
                 ledger.bump(agg.getFingerprint(), agg.getCount(), agg.getLastSeen());
@@ -431,6 +482,37 @@ public class AutoFixPipeline {
                         "命中豁免规则 " + rule.label() + ": " + rule.reason());
             }
         });
+    }
+
+    /**
+     * 观察态到期复查(每轮开头调用, 不依赖错误再现触发 —— 未再现的观察态才不会永远挂着)。
+     *
+     * 判定依据是 last_seen 与 created_at 的大小关系: 进观察态时 last_seen 必早于
+     * created_at(事件时间 < 插入时刻), 观察期内的再现会经 bump 推高 last_seen。
+     * 归零 → TRANSIENT 归档(不计有效 bug); 再现 → 升级 OPEN 从此走正常链路。
+     */
+    private Map<String, Integer> reviewDueObservations() {
+        if (!transiency.enabled()) {
+            return Map.of();
+        }
+        List<FixRecordStore.FixRecord> due = ledger.dueObservations(System.currentTimeMillis() / 1000);
+        int upgraded = 0;
+        int archived = 0;
+        for (FixRecordStore.FixRecord rec : due) {
+            if (transiency.recurredDuringObservation(rec)) {
+                if (ledger.markStatusByAfNo(rec.afNo(), ResolveStatus.OPEN,
+                        "观察期后仍持续, 疑似瞬时被推翻(自动升级)")) {
+                    upgraded++;
+                }
+            } else if (ledger.markTransient(rec.afNo(),
+                    "发版窗口瞬时错误(观察窗内归零, 自动归档)")) {
+                archived++;
+            }
+        }
+        if (!due.isEmpty()) {
+            log.info("观察态复查: 到期 {} 条 → 升级 {} 条, 瞬时归档 {} 条", due.size(), upgraded, archived);
+        }
+        return due.isEmpty() ? Map.of() : Map.of("upgraded", upgraded, "transient", archived);
     }
 
     /**
