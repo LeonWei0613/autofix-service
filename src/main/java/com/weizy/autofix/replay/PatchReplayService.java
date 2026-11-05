@@ -8,6 +8,7 @@ import com.weizy.autofix.ledger.FixRecordStore.FixRecord;
 import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.llm.LlmClient;
 import com.weizy.autofix.llm.LlmDiagnosis;
+import com.weizy.autofix.llm.TokenMeter;
 import com.weizy.autofix.patch.PatchFlow;
 import com.weizy.autofix.pipeline.PatternMatcher;
 import com.weizy.autofix.report.ReportWriter;
@@ -78,6 +79,10 @@ public class PatchReplayService {
                     "已有回放在执行中(补丁链路分钟级, 且同一服务共享 worktree), 等它结束再发下一条");
         }
         try {
+            // 任务级 token 计量: 回放跑的是与常规流水线同一套 LLM 调用链(诊断 + N 轮审查/修订),
+            // 但回放会**重跑诊断**而不是复用台账旧结论, 所以同一工单两次回放的 token 数会不同。
+            // 这正是复测结果有方差的原因——有了计量才能把"结论变了"与"花的钱变了"分开看
+            TokenMeter.begin(afNo);
             ReplayResult r = doReplay(afNo, t0);
             log.info("[replay][{}] 完成: {} · 证据={} · 耗时 {}ms · 快照={}",
                     afNo, r.outcome(), r.hydration(), r.elapsedMs(), r.snapshotPath());
@@ -86,6 +91,9 @@ public class PatchReplayService {
             log.error("[replay][{}] 回放异常: {}", afNo, ex.getMessage(), ex);
             return ReplayResult.abort(afNo, null, "ERROR", "回放异常: " + ex.getMessage());
         } finally {
+            // 先结算 token 再释放单飞闸门: 汇总日志属于本次回放的产出, 而闸门一放开
+            // 下一条回放就可能开始, 两次的日志会交错到对方的区间里
+            TokenMeter.end();
             running.set(false);
         }
     }

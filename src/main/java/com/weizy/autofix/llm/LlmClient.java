@@ -22,6 +22,11 @@ import java.util.Optional;
 /**
  * LLM 诊断客户端: OpenAI 兼容协议(当前指向百炼兼容模式; 切公司资源仅改 base-url/key 配置)。
  * 输出仅为建议文本, 不产生任何落盘动作。
+ *
+ * 全部对外方法最终都收敛到 {@link #chat(LlmStage, String, String)} 一个出口, token 计量
+ * 因此只需在这一处埋点即可覆盖诊断/审查/修订/自检四条路径, 不存在漏埋的调用点。
+ * 计量分两层: 本类打调用级明细, {@link TokenMeter} 按任务(一条工单)累计——任务边界由
+ * AutoFixPipeline.runOnce 与 PatchReplayService.replay 负责开启与结算。
  */
 @Slf4j
 @Component
@@ -80,7 +85,7 @@ public class LlmClient {
         }
         String userPrompt = promptBuilder.buildUserPrompt(agg, ctx, pattern);
         try {
-            String content = chat(userPrompt);
+            String content = chat(LlmStage.DIAGNOSE, userPrompt);
             LlmDiagnosis d = parseJson(content);
             if (d == null || !d.valid()) {
                 log.warn("LLM 输出无法解析为有效诊断: {}", SlsErrorPullerLite.truncate(content, 200));
@@ -97,7 +102,7 @@ public class LlmClient {
     /** 链路自检: 极短 prompt 验证 endpoint/key/model 三项配置可用 */
     public Optional<String> ping() {
         try {
-            return Optional.of(chat("请只回复一个JSON对象: {\"ok\":true}"));
+            return Optional.of(chat(LlmStage.PING, "请只回复一个JSON对象: {\"ok\":true}"));
         } catch (Exception ex) {
             log.error("LLM 连通性测试失败: {}", ex.getMessage());
             return Optional.empty();
@@ -114,7 +119,7 @@ public class LlmClient {
             return Optional.empty();
         }
         try {
-            String content = chat(ReviewPromptBuilder.REVIEW_SYSTEM_PROMPT,
+            String content = chat(LlmStage.REVIEW, ReviewPromptBuilder.REVIEW_SYSTEM_PROMPT,
                     reviewPromptBuilder.buildChecklistPrompt(ctx));
             return parseReview(content);
         } catch (Exception ex) {
@@ -133,7 +138,7 @@ public class LlmClient {
             return Optional.empty();
         }
         try {
-            String content = chat(ReviewPromptBuilder.REVIEW_SYSTEM_PROMPT,
+            String content = chat(LlmStage.REVISE, ReviewPromptBuilder.REVIEW_SYSTEM_PROMPT,
                     reviewPromptBuilder.buildRevisePrompt(ctx, findings));
             String s = content.trim();
             // LLM 放弃修订: 返回 {"revised": false, ...}
@@ -163,12 +168,12 @@ public class LlmClient {
         return review.valid() ? Optional.of(review) : Optional.empty();
     }
 
-    String chat(String userPrompt) throws Exception {
-        return chat(DiagnosisPromptBuilder.SYSTEM_PROMPT, userPrompt);
+    String chat(LlmStage stage, String userPrompt) throws Exception {
+        return chat(stage, DiagnosisPromptBuilder.SYSTEM_PROMPT, userPrompt);
     }
 
     /** V2.2: 审查/修订阶段用独立 system 人设(裁定者而非诊断者) */
-    String chat(String systemPrompt, String userPrompt) throws Exception {
+    String chat(LlmStage stage, String systemPrompt, String userPrompt) throws Exception {
         String url = props.getLlm().getBaseUrl().replaceAll("/+$", "") + "/chat/completions";
         String body = mapper.writeValueAsString(new java.util.LinkedHashMap<>() {{
             put("model", props.getLlm().getModel());
@@ -186,16 +191,40 @@ public class LlmClient {
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
 
+        long t0 = System.currentTimeMillis();
         HttpResponse<String> resp = client().send(req, HttpResponse.BodyHandlers.ofString());
+        long elapsedMs = System.currentTimeMillis() - t0;
         if (resp.statusCode() / 100 != 2) {
             throw new IllegalStateException("LLM HTTP " + resp.statusCode() + ": " + SlsErrorPullerLite.truncate(resp.body(), 300));
         }
         JsonNode root = mapper.readTree(resp.body());
+        // token 计量放在 content 校验**之前**: "无 content"的异常响应(如被安全策略拦截、
+        // 模型只回了空串)同样已经吃掉了整个 prompt 的输入 token, 先记账再抛异常才不漏这笔钱
+        TokenUsage usage = TokenUsage.from(root);
+        logUsage(stage, usage, elapsedMs);
+        TokenMeter.record(stage, usage, elapsedMs);
+
         JsonNode content = root.path("choices").path(0).path("message").path("content");
         if (content.isMissingNode() || content.asText().isBlank()) {
             throw new IllegalStateException("LLM 返回无 content");
         }
         return content.asText();
+    }
+
+    /**
+     * 调用级明细。usage 缺失走 WARN 而不是静默记 0: 静默 0 会让计量退化成"日志一切正常
+     * 但数字全是假的", 而这种退化要等到拿它做成本决策时才会被发现。
+     */
+    private void logUsage(LlmStage stage, TokenUsage usage, long elapsedMs) {
+        if (!usage.present()) {
+            log.warn("LLM 调用[{}] 响应无 usage 字段, 本次 token 无法计量(model={} 耗时 {}ms);"
+                            + " 持续出现说明 endpoint 非 OpenAI 兼容或网关裁剪了该字段",
+                    stage.label(), props.getLlm().getModel(), elapsedMs);
+            return;
+        }
+        log.info("LLM 调用[{}] model={} 输入 {} tokens · 输出 {} tokens · 合计 {} tokens · 耗时 {}ms",
+                stage.label(), props.getLlm().getModel(),
+                usage.promptTokens(), usage.completionTokens(), usage.totalTokens(), elapsedMs);
     }
 
     /** 剥围栏/前后噪声, 提取第一个 { 到最后一个 } */

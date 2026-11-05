@@ -13,6 +13,7 @@ import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.ledger.ResolveStatus;
 import com.weizy.autofix.llm.LlmClient;
 import com.weizy.autofix.llm.LlmDiagnosis;
+import com.weizy.autofix.llm.TokenMeter;
 import com.weizy.autofix.patch.PatchFlow;
 import com.weizy.autofix.report.ReportWriter;
 import com.weizy.autofix.signal.ErrorEvent;
@@ -106,6 +107,8 @@ public class AutoFixPipeline {
             int reviewFailed = 0;
             int patchAborted = 0;
             int observed = 0;
+            // 轮级 token 汇总: 每条指纹是一个任务, 在 for 的 finally 里把任务结算累加进来
+            TokenMeter.Tally roundTally = new TokenMeter.Tally();
             int patchBudget = props.getPatch().getMaxPerRun();
             // 规则 -> 命中事件数: 汇总卡与 /run/now 靠它回答"哪条豁免规则吞得最多"
             Map<String, Integer> exemptByRule = new LinkedHashMap<>();
@@ -115,6 +118,12 @@ public class AutoFixPipeline {
             // 主动扫描而非等再现触发 —— 未再现的观察态才不会永远挂在台账里
             Map<String, Integer> transiencyReview = dryRun ? Map.of() : reviewDueObservations();
             for (FingerprintAggregator.AggregatedError agg : aggs) {
+                // 任务级 token 计量的边界 = 一条指纹的处理。begin 时只有指纹(afNo 要等豁免/退避
+                // 判定之后才生成), 生成后由 processOne 内部 rename 补写。早退路径(豁免/退避/观察态)
+                // 一次 LLM 都不调, end() 对零调用静默, 不会刷出成百行 "0 tokens" 淹没真实消耗。
+                // begin 放 try 之外、end 放 finally 之内: 调度线程是复用的, 漏清理会让下一条
+                // 工单继承本条的计数, 而那种错误在日志上完全看不出来
+                TokenMeter.begin(agg.getFingerprint());
                 try {
                     Result r = processOne(agg, dryRun, patchBudget);
                     if (r.patternKey() != null) {
@@ -148,6 +157,9 @@ public class AutoFixPipeline {
                     failedItems.add(agg.getLast().getLogstore() + "/"
                             + agg.getLast().getExceptionType() + ": " + ex.getMessage());
                     log.error("[{}] 处理失败: {}", agg.getFingerprint(), ex.getMessage(), ex);
+                } finally {
+                    // 异常路径也必须结算: 抛异常前很可能已经调过诊断(那笔 token 已经计费了)
+                    roundTally.add(TokenMeter.end());
                 }
             }
             warnIfExemptionSwallowsTooMuch(events.size(), exemptedEvents, exemptByRule);
@@ -179,6 +191,12 @@ public class AutoFixPipeline {
             if (mrCreated > 0 || patched > 0 || reviewFailed > 0 || patchAborted > 0) {
                 summary.put("patch", Map.of("patched", patched, "mrCreated", mrCreated,
                         "reviewFailed", reviewFailed, "aborted", patchAborted));
+            }
+            // 轮级 LLM 消耗: 零调用时不输出——豁免吃掉整轮的场景(实测有过 39/39 全豁免)
+            // 不该多一行没信息量的汇总
+            if (!roundTally.isEmpty()) {
+                log.info("本轮 LLM 消耗汇总: {}", roundTally.describe());
+                summary.put("llmTokens", roundTally.toMap());
             }
             if (exemptedEvents > 0) {
                 summary.put("exemptedEvents", exemptedEvents);
@@ -305,6 +323,9 @@ public class AutoFixPipeline {
         }
 
         String afNo = dryRun ? reportWriter.nextDryRunNo() : nextFreeAfNo();
+        // 计量标识从指纹换成工单号: 任务级汇总日志要能和台账/报告对得上,
+        // 而指纹是一长串哈希, 拿着它反查工单反而多一步
+        TokenMeter.rename(afNo);
         CodeContext ctx = contextProvider.build(agg);
         // 模式匹配在上下文之后、LLM 之前: Map O(1) 查询零成本, 命中时历史结论
         // 注入 prompt 把"从零推理"收敛为"验证已知假设"(豁免/退避拦下的不会走到这, 不计入分母)
