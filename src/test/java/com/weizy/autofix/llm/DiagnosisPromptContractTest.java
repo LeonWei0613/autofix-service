@@ -211,7 +211,9 @@ class DiagnosisPromptContractTest {
     }
 
     private static LlmClient client() {
-        return new LlmClient(new AutoFixProperties(), new DiagnosisPromptBuilder(), new ReviewPromptBuilder());
+        // ReviewPromptBuilder 需注入 AutoFixProperties(diff 字符预算来自 patch.review-diff-chars)
+        return new LlmClient(new AutoFixProperties(), new DiagnosisPromptBuilder(),
+                new ReviewPromptBuilder(new AutoFixProperties()));
     }
 
     private static FingerprintAggregator.AggregatedError agg() {

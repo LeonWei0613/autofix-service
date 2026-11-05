@@ -136,7 +136,8 @@ public class PatchFlow {
         // ④ 多轮审查(gate 链 + 修订状态机)
         WorktreeContext ctx = new WorktreeContext(afNo, service, repoPath, worktree,
                 patch.text(), diagnosis);
-        ReviewPipeline.ReviewOutcome review = reviewPipeline.review(ctx, props.getPatch().getMaxReviewRounds());
+        ReviewPipeline.ReviewOutcome review = reviewPipeline.review(ctx,
+                props.getPatch().getMaxReviewRounds(), props.getPatch().getMinGreenRounds());
         appendReport(afNo, pipelineDryRun, renderSection(
                 "补丁审查(" + review.status() + ", " + review.rounds() + " 轮)",
                 review.reason() == null ? List.of() : List.of(review.reason()),

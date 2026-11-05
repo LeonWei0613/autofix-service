@@ -277,6 +277,30 @@ public class AutoFixProperties {
         private int maxPerRun = 1;
         /** 审查轮数上限(方案决策 4: 轮数上限 5 是成本护栏) */
         private int maxReviewRounds = 5;
+        /**
+         * 通过所需的最少连续全绿轮数。默认 1(单轮通过)。
+         *
+         * 原设计是 2("防止一次侥幸通过"), 但 4 个 gate 里 compile/unit-test/security-scan
+         * 都是**确定性**判定——同一补丁重跑结果必然相同, 第二轮零信息增量;
+         * 唯一随机的 diff-checklist 重跑只是再掷一次骰子, LLM 每轮都能生成新 nitpick,
+         * greenStreak 随时归零。T3 实测 -637 第 3 轮全绿、第 4 轮又红, 4 轮烧掉 1173s
+         * 仍 REVIEW_FAILED——双轮全绿在随机裁判下是低概率出口, 不是稳定性证据。
+         *
+         * 兜底改由三处承担: confidence 必须 high、full 模式 MR 由人工点合并、
+         * pattern_case 积累成熟度。配 <1 按 1 处理。
+         */
+        private int minGreenRounds = 1;
+        /**
+         * 审查/修订 prompt 里 diff 的字符预算。
+         *
+         * 原为硬编码 6000。T3 实测 -637 带新增测试文件的 diff 被截断, 审查 finding 直接写
+         * "被截断...证据不足", 而 REVIEW_SYSTEM_PROMPT 铁律第 3 条要求"证据不足宁可
+         * passed=false"——**截断自己制造了否决理由**; revise prompt 同样截断, 模型看不到
+         * 自己的完整补丁, 却被要求输出"完整 diff", 无从遵守。
+         *
+         * 与 llm.max-input-chars 无关(那个只管诊断阶段的代码切片预算)。
+         */
+        private int reviewDiffChars = 12000;
         /** 被治理工程 JDK 目录; 空=继承本进程 JAVA_HOME(autofix 与被治理工程同为 JDK21) */
         private String javaHome = "";
         /** worktree 根目录; 空=各被治理仓库同级 .autofix-wt/{service} */

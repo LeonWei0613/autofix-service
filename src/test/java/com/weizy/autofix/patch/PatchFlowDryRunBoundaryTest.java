@@ -71,7 +71,7 @@ class PatchFlowDryRunBoundaryTest {
         // full 路径会取 merge worktree 路径并 toString(), 不 stub 就是 NPE 而不是真实失败
         when(worktrees.worktreePath(anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc-merge"));
         when(applier.apply(any(), anyString())).thenReturn(null);
-        when(reviewPipeline.review(any(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
+        when(reviewPipeline.review(any(), anyInt(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
                 ReviewPipeline.ReviewStatus.PASSED, 2, List.of("compile✓"), DIFF, null));
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
                 branches, mrPublisher, ledger, cases, reportWriter);
@@ -103,7 +103,7 @@ class PatchFlowDryRunBoundaryTest {
 
     @Test
     void pipelineDryRunSkipsCaseRecordOnReviewFailure() {
-        when(reviewPipeline.review(any(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
+        when(reviewPipeline.review(any(), anyInt(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
                 ReviewPipeline.ReviewStatus.REVIEW_FAILED, 3, List.of("compile✗"), DIFF, "编译失败"));
 
         PatchFlow.PatchFlowResult r = flow.run("AF-T", "svc", REPO, DIFF,
@@ -111,6 +111,18 @@ class PatchFlowDryRunBoundaryTest {
 
         assertEquals("REVIEW_FAILED", r.outcome());
         verifyNoInteractions(branches, mrPublisher, cases, ledger);
+    }
+
+    @Test
+    void reviewRoundsConfigIsActuallyPassedThrough() {
+        // max-review-rounds / min-green-rounds 是 T3 5.4 的旋钮, 配了没传就等于没配。
+        // 本文件其余用例都把 reviewPipeline 桩成 anyInt(), 检不出这类断线, 单独钉一条
+        props.getPatch().setMaxReviewRounds(4);
+        props.getPatch().setMinGreenRounds(2);
+
+        flow.run("AF-T", "svc", REPO, DIFF, Optional.of(PATTERN), diagnosis(), true);
+
+        verify(reviewPipeline).review(any(), eq(4), eq(2));
     }
 
     @Test

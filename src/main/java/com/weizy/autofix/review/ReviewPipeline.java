@@ -20,9 +20,16 @@ import java.util.Optional;
  *   同一句 finding 连续两轮 = 空转, 立即终止; "让 LLM 再看一遍"不是证据。
  * ② 轮数上限(默认 5)是成本护栏, 只兜底防失控, 不该成为常态出口。
  *
- * 通过条件(AND): 无新证据连续 2 轮(即连续两轮全绿) + 全 gate 绿 + 诊断 confidence ≥ high。
+ * 通过条件(AND): 连续 minGreenRounds 轮全绿(默认 1) + 全 gate 绿 + 诊断 confidence = high。
  * confidence 不到 high 即使全绿也 REVIEW_FAILED——这是方案刻意的保守取向:
  * 半自动的价值在"省人工改码", 不在"强行出 MR"; 模型自己都没把握的修复转人工。
+ *
+ * minGreenRounds 为何默认 1 而不是 2(T3 5.4 的修正): 4 个 gate 里 compile/unit-test/
+ * security-scan 都是确定性判定, 同一补丁重跑结果必然相同——"再跑一轮"对它们零信息增量;
+ * 唯一随机的 diff-checklist 重跑只是再掷一次骰子, 而 LLM 每轮都能生成新 nitpick,
+ * greenStreak 随时归零。T3 实测 -637 第 3 轮全绿、第 4 轮又红, 4 轮烧 1173s 仍失败。
+ * "连续两轮全绿"度量的其实是裁判的方差, 不是补丁的稳定性。兜底改由三处承担:
+ * confidence=high、full 模式 MR 由人工点合并、pattern_case 积累成熟度。
  *
  * 修订路径: findings -> LLM 修订(完整 diff) -> worktree 重置 -> 重新 apply -> 下一轮。
  * 修订产物必须重新过 PatchGenerator 全套校验(git apply --check): 修订不豁免任何门禁。
@@ -46,10 +53,12 @@ public class ReviewPipeline {
     }
 
     /**
-     * @param maxRounds 轮数上限(调用方从配置取; /admin review 可覆盖)
+     * @param maxRounds      轮数上限(调用方从配置取; /admin review 可覆盖)
+     * @param minGreenRounds 通过所需的最少连续全绿轮数(调用方从配置取); <1 按 1 处理
      * @return status: PASSED / REVIEW_FAILED / REDLINE(安全红线, 与失败区分——转人工理由不同)
      */
-    public ReviewOutcome review(WorktreeContext ctx, int maxRounds) {
+    public ReviewOutcome review(WorktreeContext ctx, int maxRounds, int minGreenRounds) {
+        int minGreen = Math.max(1, minGreenRounds);
         List<String> evidenceLog = new ArrayList<>();
         RoundResult prev = null;
         int greenStreak = 0;   // 连续全绿轮数(通过条件之一)
@@ -67,16 +76,16 @@ public class ReviewPipeline {
             }
             if (r.allPassed()) {
                 greenStreak++;
-                // 连续两轮全绿 + 置信度达标 = 通过。首轮绿还要再空跑一轮确认稳定性
-                // (首轮绿可能是修订刚好碰巧过了, 第二轮无新证据才说明结论稳定)
-                if (greenStreak >= 2) {
+                // 连续 minGreen 轮全绿 + 置信度达标 = 通过(默认 1, 理由见类注释)
+                if (greenStreak >= minGreen) {
                     if ("high".equals(ctx.diagnosis().confidenceLabel())) {
                         return outcome(ctx, ReviewStatus.PASSED, round, evidenceLog, currentPatch, null);
                     }
                     return outcome(ctx, ReviewStatus.REVIEW_FAILED, round, evidenceLog, currentPatch,
                             "全 gate 绿但诊断置信度为 " + ctx.diagnosis().confidenceLabel() + "(需 high), 按保守规则转人工");
                 }
-                // 只绿了一轮: 再跑一轮确认(不加 token 成本, gate 都是机器判定)
+                // 未达 minGreen: 再跑一轮。注意这一轮会**重新调用 LLM 审查**
+                // (diff-checklist 不是机器判定), 所以 minGreen>1 是有 token 成本的
                 prev = r;
                 continue;
             }

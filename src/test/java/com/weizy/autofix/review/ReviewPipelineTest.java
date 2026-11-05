@@ -25,12 +25,20 @@ import static org.mockito.Mockito.when;
 /**
  * 多轮审查状态机终止条件测试(方案决策 4 的行为定义)。
  * 终止条件是这套系统"什么时候敢自动通过"的全部边界, 每一条都要有测试钉死:
- *   连续 2 轮全绿 + high 才过; redline 立即停; 同一失败连续 2 轮空停;
- *   轮数上限兜底; 修订产物重过门禁。
+ *   连续 minGreenRounds 轮全绿(默认 1) + high 才过; redline 立即停;
+ *   同一失败连续 2 轮空停; 轮数上限兜底; 修订产物重过门禁。
+ *
+ * minGreenRounds 默认 1 的理由见 ReviewPipeline 类注释(T3 5.4): 4 个 gate 里只有
+ * diff-checklist 是随机判定, compile/unit-test/security-scan 重跑零信息增量,
+ * "连续两轮全绿"度量的是裁判方差而非补丁稳定性。这里同时钉死旋钮两端——
+ * 配 2 时恢复旧的双轮要求, 配 <1 时按 1 处理(否则 greenStreak>=0 恒真会直接放行)。
  */
 class ReviewPipelineTest {
 
     private static final String DIFF = "--- a/Foo.java\n+++ b/Foo.java\n@@ -1 +1 @@\n-x\n+y\n";
+
+    /** 生产默认值(patch.min-green-rounds), 大部分用例用它 */
+    private static final int DEFAULT_MIN_GREEN = 1;
 
     private final LlmClient llmClient = mock(LlmClient.class);
     private final WorktreeManager worktrees = mock(WorktreeManager.class);
@@ -79,37 +87,78 @@ class ReviewPipelineTest {
         when(applier.apply(any(), anyString())).thenReturn(null);
     }
 
+    // ==================== 通过条件: minGreenRounds 旋钮 ====================
+
     @Test
-    void passesAfterTwoGreenRoundsWithHighConfidence() {
+    void passesOnFirstGreenRoundWithHighConfidence() {
+        // 默认 minGreenRounds=1: 首轮全绿 + high 即通过, 不再空跑第二轮
+        // (T3 -637 的 1173s 里 4 次 mvn compile 就是这么烧掉的)
         ScriptedGate g = new ScriptedGate("all").then(GateResult.pass(), GateResult.pass());
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
+        assertTrue(out.passed());
+        assertEquals(1, out.rounds());
+    }
+
+    @Test
+    void minGreenRoundsTwoRestoresDoubleGreenRequirement() {
+        // 旋钮另一端: 配 2 时恢复 V2.2 原行为(首轮绿不算, 第二轮也绿才过)
+        ScriptedGate g = new ScriptedGate("all").then(GateResult.pass(), GateResult.pass());
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, 2);
         assertTrue(out.passed());
         assertEquals(2, out.rounds());
     }
+
+    @Test
+    void minGreenRoundsTwoWithSecondRoundRedDoesNotPass() {
+        // 配 2 且第二轮转红: greenStreak 归零, 之后还要**再攒满两轮**绿才出口——
+        // 轮1绿(streak=1) → 轮2红(streak=0, 修订) → 轮3绿(streak=1) → 轮4绿(streak=2, 过)。
+        // 这正是 T3 -637 第3轮绿第4轮红的形态: 一次转红的代价是多烧两轮 mvn + LLM,
+        // 保留旋钮就是为了能复现旧行为并看清它的成本
+        stubHealthyRevision();
+        ScriptedGate g = new ScriptedGate("all").then(
+                GateResult.pass(), GateResult.failOne("第2轮新挑出的毛病"), GateResult.pass());
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, 2);
+        assertTrue(out.passed());
+        assertEquals(4, out.rounds());
+    }
+
+    @Test
+    void minGreenRoundsBelowOneIsClampedToOne() {
+        // 配 0 按 1 处理: 否则 greenStreak >= 0 恒真, gate 结果还没看就判通过
+        ScriptedGate g = new ScriptedGate("all").then(GateResult.pass());
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, 0);
+        assertTrue(out.passed());
+        assertEquals(1, out.rounds());
+    }
+
+    @Test
+    void negativeMinGreenRoundsIsClampedToOne() {
+        ScriptedGate g = new ScriptedGate("all").then(GateResult.pass());
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, -3);
+        assertTrue(out.passed());
+        assertEquals(1, out.rounds());
+    }
+
+    // ==================== 置信度门槛(与 minGreenRounds 独立) ====================
 
     @Test
     void greenButMediumConfidenceFails() {
-        // 方案刻意保守: 全 gate 绿但置信度不到 high, 照样转人工
+        // 方案刻意保守: 全 gate 绿但置信度不到 high, 照样转人工。
+        // 单轮通过下这个判定提前到第 1 轮, 省掉一整轮 mvn + LLM
         ScriptedGate g = new ScriptedGate("all").then(GateResult.pass(), GateResult.pass());
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("medium"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("medium"), 5, DEFAULT_MIN_GREEN);
         assertFalse(out.passed());
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("置信度"));
+        assertEquals(1, out.rounds());
     }
 
-    @Test
-    void firstGreenRoundIsNotEnough() {
-        // 首轮绿必须再确认一轮(可能碰巧过), 脚本耗尽后恒绿 → 第二轮也绿才 PASSED
-        ScriptedGate g = new ScriptedGate("all").then(GateResult.pass());
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
-        assertTrue(out.passed());
-        assertEquals(2, out.rounds());
-    }
+    // ==================== 其余终止条件(与 minGreenRounds 无关) ====================
 
     @Test
     void redlineTerminatesImmediately() {
         ScriptedGate g = new ScriptedGate("sec").then(GateResult.redline("命中命令执行模式"));
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertEquals(ReviewPipeline.ReviewStatus.REDLINE, out.status());
         assertEquals(1, out.rounds());
         assertTrue(out.reason().contains("安全红线"));
@@ -121,7 +170,7 @@ class ReviewPipelineTest {
         // 三轮同一句失败: 轮 2 无新证据(flat=1), 轮 3 flat=2 → 空转终止
         ScriptedGate g = new ScriptedGate("compile").then(
                 GateResult.failOne("错误A"), GateResult.failOne("错误A"), GateResult.failOne("错误A"));
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("空转"));
         assertEquals(3, out.rounds());
@@ -135,7 +184,7 @@ class ReviewPipelineTest {
                 GateResult.failOne("错误1"), GateResult.failOne("错误2"),
                 GateResult.failOne("错误3"), GateResult.failOne("错误4"),
                 GateResult.failOne("错误5"));
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("上限"));
     }
@@ -143,19 +192,19 @@ class ReviewPipelineTest {
     @Test
     void revisionAppliedThenPasses() {
         stubHealthyRevision();
-        // 轮 1 失败 → 修订 → 轮 2/3 连续绿 → PASSED(共 3 轮)
+        // 轮 1 失败 → 修订 → 轮 2 绿即通过(单轮通过下比旧行为省 1 轮)
         ScriptedGate g = new ScriptedGate("compile").then(
                 GateResult.failOne("错误A"), GateResult.pass(), GateResult.pass());
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertTrue(out.passed());
-        assertEquals(3, out.rounds());
+        assertEquals(2, out.rounds());
     }
 
     @Test
     void llmRefusalFailsReview() {
         when(llmClient.revisePatch(any(), anyList())).thenReturn(Optional.empty());
         ScriptedGate g = new ScriptedGate("compile").then(GateResult.failOne("错误A"));
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("无法修订"));
     }
@@ -165,7 +214,7 @@ class ReviewPipelineTest {
         // 修订产物不是合法 diff: 硬凑防线兜底(修订不豁免门禁)
         when(llmClient.revisePatch(any(), anyList())).thenReturn(Optional.of("看起来是代码不是 diff"));
         ScriptedGate g = new ScriptedGate("compile").then(GateResult.failOne("错误A"));
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("不是合法 unified diff"));
     }
@@ -176,7 +225,7 @@ class ReviewPipelineTest {
         when(worktrees.reset(any())).thenReturn(true);
         when(applier.apply(any(), anyString())).thenReturn("patch does not apply");
         ScriptedGate g = new ScriptedGate("compile").then(GateResult.failOne("错误A"));
-        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("应用失败"));
     }
@@ -196,7 +245,7 @@ class ReviewPipelineTest {
             }
         };
         when(llmClient.revisePatch(any(), anyList())).thenReturn(Optional.empty());
-        ReviewPipeline.ReviewOutcome out = pipeline(bomb).review(ctx("high"), 5);
+        ReviewPipeline.ReviewOutcome out = pipeline(bomb).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("gate 执行异常") || out.reason().contains("无法修订"));
     }

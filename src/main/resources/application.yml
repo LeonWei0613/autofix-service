@@ -197,8 +197,17 @@ autofix:
     # include-services: cloudonlineapi
     # 每轮最多跑几条补丁链路: mvn compile 分钟级, 不限额会拖死整轮拉取
     max-per-run: 1
-    # 审查轮数上限(方案决策 4: 成本护栏, 只兑底防失控, 不该成为常态出口)
+    # 审查轮数上限(方案决策 4: 成本护栏, 只兜底防失控, 不该成为常态出口)
     max-review-rounds: 5
+    # 通过所需的最少连续全绿轮数。1=单轮通过: 4 个 gate 里 compile/unit-test/security-scan
+    # 都是确定性判定, 同一补丁重跑结果必然相同, 第二轮零信息增量; 唯一随机的
+    # diff-checklist 重跑只是再掷一次骰子。T3 实测 -637 第3轮绿第4轮红, 4 轮烧 1173s
+    # 仍 REVIEW_FAILED。兜底改由 confidence=high + 人工合 MR + pattern_case 积累承担。
+    min-green-rounds: 1
+    # 审查/修订 prompt 里 diff 的字符预算。原硬编码 6000 会截断, 而截断被审查当成
+    # "证据不足"直接否决(T3 5.3); revise 同样截断会让模型无法输出完整 diff。
+    # 与 llm.max-input-chars 无关(那个只管诊断阶段的代码切片预算)。
+    review-diff-chars: 12000
     # 被治理工程 JDK 目录; 空=继承本进程 JAVA_HOME(autofix 与被治理工程同为 JDK21)。
     # mvn 脚本 JAVA_HOME 空时会用 brew 最新 JDK, Lombok 静默失效满屏找不到符号(V2.1 实测坑)
     java-home: ""
