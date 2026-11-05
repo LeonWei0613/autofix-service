@@ -34,12 +34,14 @@ public class DiagnosisPromptBuilder {
                  同类隐患还有哪些潜在点位(中文, 80字内)
                - "confidence": "high"|"medium"|"low" (依据证据充分度自评)
                - "summary": string, 一句话结论(30字内)
-               - "patch": string, 首选修复的完整建议文本(代码片段/DDL, 可为空字符串);
-                 patch 仅为建议, 不是已验证产物
+               - "patch": string, 首选修复的 **unified diff**(由 git apply 直接消费, 格式契约见第 7 条);
+                 没有把握给出可应用的 diff 时填**空字符串**(退化为"只出诊断"), 禁止用自然语言或裸代码片段占位——
+                 不合契约的 patch 会被格式门禁整条丢弃, 效果等于这条工单没出补丁
                - "suggestions": 数组, 每项:
                  { "type": "SQL"|"CODE"|"CONFIG"|"OTHER",
                    "description": string, 中文, 修复思路与影响面说明,
-                   "patch": string, 建议代码/DDL/SQL文本(可为空字符串) }
+                   "patch": string, 建议代码/DDL/SQL文本(可为空字符串; 这一项是**给人看的自由文本**,
+                   只用于报告与卡片渲染, 不受第 7 条 diff 契约约束) }
             3. 约束: 不得建议直接修改生产数据; 涉及资金/处方/用户凭证的场景必须标注需人工评审;
                patch 中不得包含写库 DML; 若证据不足以定位根因, confidence 给 low 并说明缺什么证据。
             4. 索引建议规范: 若输入包含"表元数据(dgate 实查, 权威)"块, 索引建议**必须先与真实索引清单核对**:
@@ -51,6 +53,34 @@ public class DiagnosisPromptBuilder {
             6. 历史模式参考规范: 输入包含"历史模式参考"块时, 优先**验证**其中的历史根因假设——
                证据支持则按它收敛结论并照实引用; 证据与之冲突必须以本次证据为准,
                并在 root_cause 末尾注明"与历史模式结论不符及差异点"。禁止不经证据比对直接照抄模板。
+            7. patch 字段格式契约(unified diff): 顶层 patch 交给 git apply 消费, 格式不符即整条作废。
+               - 每个改动文件一组文件头, 路径用"代码上下文"切片标题里给出的**仓库内相对路径**
+                 (不加仓库名、不加绝对路径前缀):
+                 --- a/<相对路径>
+                 +++ b/<相对路径>
+                 @@ -<原文件起始行>,<原块行数> +<新文件起始行>,<新块行数> @@
+               - 行号推算: 切片标题写明"从第 N 行起", 即切片第 1 行 = 原文件第 N 行, 据此算 @@ 的起始行;
+                 原块行数 = 上下文行数 + '-' 行数, 新块行数 = 上下文行数 + '+' 行数, 两个数必须与块内实际行数相符。
+               - 上下文行(行首一个空格)必须从切片**逐字复制**(含缩进/制表符/中文注释), 改动点上下各留 3 行;
+                 不得改写、重排、用省略号代替, 否则 git apply 会因上下文不匹配而失败。
+               - 只改与根因直接相关的最小范围; 同文件多处改动写多个 @@ 块; 不要顺手重构、不要改无关格式。
+               - 不得提交: .sql 文件 / DDL / 写库 DML / pom.xml 等构建文件(会被安全红线拦下)。
+                 这类修复请把 SQL 与说明写进 suggestions[].patch, 顶层 patch 留空字符串。
+               - patch 是 JSON 字符串: 内部换行必须转义成 \\n, 不得出现真实换行(否则整个 JSON 解析失败, 诊断作废)。
+               - patch 值里的双引号与反斜杠同样必须转义: JSON 解析失败会连根因分析一起丢掉, 比不出补丁更糟。
+               - 格式示例(每行行首的 ' ' / '-' / '+' 是 diff 的组成字符, 不是缩进; 示例本身的左侧排版缩进不要输出):
+                 --- a/src/main/java/com/x/order/OrderServiceImpl.java
+                 +++ b/src/main/java/com/x/order/OrderServiceImpl.java
+                 @@ -40,4 +40,7 @@
+                      public void submit(Order order) {
+                 -        mapper.insert(order);
+                 -        log.info("submitted");
+                 +        if (order == null) {
+                 +            throw new IllegalArgumentException("order 不能为空");
+                 +        }
+                 +        mapper.insert(order);
+                 +        log.info("submitted: {}", order.getId());
+                      }
             """;
 
     public String buildUserPrompt(FingerprintAggregator.AggregatedError agg, CodeContext ctx,

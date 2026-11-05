@@ -30,7 +30,10 @@ public class LlmDiagnosis {
     /** high | medium | low */
     private String confidence;
     private String summary;
-    /** 首选修复的完整建议文本(代码/DDL); V2.2 PatchGenerator 的输入 */
+    /**
+     * 首选修复的 unified diff(V2.2 PatchGenerator 的输入; 格式契约见 system prompt 第 7 条)。
+     * 空字符串 = 只出诊断不出补丁; 非 diff 文本会被格式门禁判 ABORTED。
+     */
     private String patch;
 
     private List<Suggestion> suggestions = new ArrayList<>();

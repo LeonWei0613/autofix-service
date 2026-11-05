@@ -1,7 +1,9 @@
 package com.weizy.autofix.llm;
 
+import com.fasterxml.jackson.core.json.JsonReadFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.context.CodeContext;
 import com.weizy.autofix.ledger.Pattern;
@@ -28,7 +30,16 @@ public class LlmClient {
     private final AutoFixProperties props;
     private final DiagnosisPromptBuilder promptBuilder;
     private final ReviewPromptBuilder reviewPromptBuilder;
-    private final ObjectMapper mapper = new ObjectMapper();
+    /**
+     * 诊断/审查 JSON 解析器: 只放开"字符串内未转义控制字符"这一项严格性。
+     * 顶层 patch 是 unified diff(system 第 7 条契约), 模型越是老实按多行 diff 输出,
+     * 越容易把真实换行直接写进 JSON 字符串——Jackson 默认严格模式下这会整条解析失败,
+     * 诊断降级为空(比 ABORTED 更糟: 连根因分析都丢了)。这里不做任何猜测式修补,
+     * 字段语义与校验一律不变。
+     */
+    private final ObjectMapper mapper = JsonMapper.builder()
+            .enable(JsonReadFeature.ALLOW_UNESCAPED_CONTROL_CHARS)
+            .build();
     private volatile HttpClient http;
 
     public LlmClient(AutoFixProperties props, DiagnosisPromptBuilder promptBuilder,

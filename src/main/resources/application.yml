@@ -83,7 +83,9 @@ autofix:
     base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
     api-key: ${AUTOFIX_LLM_KEY:}
     model: qwen3.8-flash
-    timeout-seconds: 120
+    # 120 -> 300: patch 字段从"建议文本"改成 unified diff 后输出体量翻倍,
+    # 实测 120s 会整条 request timed out(超时 = 诊断为空 = 补丁链路无从起跑, 比 ABORTED 更糟)
+    timeout-seconds: 300
     max-input-chars: 18000
 
   # ============ 钉钉推送 ============
