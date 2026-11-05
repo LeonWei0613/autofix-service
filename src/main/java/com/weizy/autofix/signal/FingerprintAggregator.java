@@ -192,6 +192,27 @@ public class FingerprintAggregator {
             return a;
         }
 
+        /**
+         * 回放重建(T3 补丁回放专用): 用台账里的既有事实拼一个聚合对象, 不走实时事件流。
+         *
+         * 与 of()/increase() 的三处刻意不同:
+         * ① 指纹直接取台账值而不重算——回放必须命中的就是那一条记录, 重算一旦因口径微调
+         * 得出别的值, 回放结果就对不上工单; ② count/firstSeen/lastSeen 是历史累计值,
+         * 不是本次观测值; ③ 不做环境过滤/抑制/脱敏(那是入口的职责, 台账里的已是处理后的事实)。
+         */
+        public static AggregatedError ofReplay(String fingerprint, ErrorEvent event, int count,
+                                               long firstSeen, long lastSeen, String envLabelText) {
+            AggregatedError a = new AggregatedError();
+            a.fingerprint = fingerprint;
+            a.first = event;
+            a.last = event;
+            a.count = Math.max(count, 1);
+            a.firstSeen = firstSeen;
+            a.lastSeen = lastSeen;
+            a.envLabelText = envLabelText;
+            return a;
+        }
+
         /** first=最早事件, last=最新事件(reverse 拉取时到达顺序不定, 按时间戳维护) */
         void increase(ErrorEvent e) {
             this.count++;

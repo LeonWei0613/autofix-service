@@ -13,6 +13,7 @@ import com.weizy.autofix.ledger.ResolveStatus;
 import com.weizy.autofix.llm.LlmDiagnosis;
 import com.weizy.autofix.patch.WorktreeContext;
 import com.weizy.autofix.patch.WorktreeManager;
+import com.weizy.autofix.replay.PatchReplayService;
 import com.weizy.autofix.report.ReportWriter;
 import com.weizy.autofix.review.ReviewPipeline;
 import com.weizy.autofix.review.RoundResult;
@@ -62,6 +63,7 @@ public class AdminController {
     private final ReviewPipeline reviewPipeline;
     private final PatternCaseStore cases;
     private final ReportWriter reportWriter;
+    private final PatchReplayService replayService;
 
     /**
      * 标记某个工单的解决状态。
@@ -356,6 +358,48 @@ public class AdminController {
         out.put("hint", result.allPassed() && !result.anyRedline()
                 ? "gate 全绿。是否合入 MR 由人判断(诊断置信度 " + r.confidence() + ")"
                 : "仍有失败。继续修走 POST /admin/" + afNo + "/escalate?note=...");
+        return out;
+    }
+
+    /**
+     * T3 存量工单补丁回放: 按台账重建现场重跑「上下文 -> 诊断 -> 补丁链路」, **强制 dry-run**。
+     *
+     * 与 /{afNo}/review 的区别: review 是对已存留补丁重跑 gate(要 worktree 还活着),
+     * 回放是从零重跑整条链路(包含 LLM 诊断), 因此 dry-run 工单也能回放。
+     *
+     * 四条边界(实现在 PatchReplayService, 测试钉在 PatchReplayServiceTest):
+     * 不推卡片、不进 pattern_case、不写台账 patch 列、结果只写独立报告
+     * (底稿 reports/dryrun/{afNo}.md + 快照 reports/replay/{afNo}-{时间}.md)。
+     *
+     * 同步分钟级接口(LLM 诊断 + worktree 编译/单测 gate), 单飞: 上一条未结束时返回 BUSY。
+     */
+    @PostMapping("/{afNo}/patch-replay")
+    public Map<String, Object> patchReplay(@PathVariable String afNo) {
+        PatchReplayService.ReplayResult r = replayService.replay(afNo);
+        log.info("工单 {} 补丁回放: {} ({})", afNo, r.outcome(), r.hydration());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("afNo", r.afNo());
+        out.put("service", r.service());
+        out.put("outcome", r.outcome());
+        out.put("attempted", r.patchAttempted());
+        if (r.error() != null) {
+            out.put("error", r.error());
+        }
+        if (r.note() != null) {
+            out.put("note", r.note());
+        }
+        if (r.radius() != null) {
+            out.put("radius", r.radius());
+            out.put("reviewRounds", r.reviewRounds());
+        }
+        out.put("confidence", r.confidence());
+        out.put("patternKey", r.patternKey());
+        out.put("hydration", r.hydration());
+        out.put("hydrationDetail", r.hydrationDetail());
+        out.put("reportPath", r.reportPath());
+        out.put("snapshotPath", r.snapshotPath());
+        out.put("elapsedMs", r.elapsedMs());
+        out.put("boundary", "强制 dry-run: 未推卡片/未建分支/未提 MR/未写台账 patch 列/未记 pattern_case");
         return out;
     }
 

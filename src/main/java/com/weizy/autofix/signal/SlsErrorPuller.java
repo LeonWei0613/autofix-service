@@ -201,9 +201,13 @@ public class SlsErrorPuller {
     /**
      * 解析一条多行日志为结构化事件, 非 ERROR 级别或无堆栈的返回 null。
      *
+     * public: 除拉取链路外, T3 补丁回放也用它——回放从工单报告的「错误证据」块
+     * 取回原始日志文本后走同一套解析, 业务帧/异常消息/SQL 的提取口径不能分叉
+     * (分叉一次, 回放的诊断输入就与生产不是同一个东西, 回放结论也就不能代表生产)。
+     *
      * @param source SLS __source__(采集端机器 IP), 环境判定的权威来源
      */
-    ErrorEvent parse(String logstore, String content, long timeSec, String source) {
+    public ErrorEvent parse(String logstore, String content, long timeSec, String source) {
         if (content == null || content.isBlank()) {
             return null;
         }

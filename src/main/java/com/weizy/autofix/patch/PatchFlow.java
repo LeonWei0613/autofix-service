@@ -77,6 +77,18 @@ public class PatchFlow {
     }
 
     /**
+     * 回放通道(T3)的准入判定: 与 shouldAttempt 同口径, 但**跳过灰度白名单**。
+     *
+     * include-services 管的是"哪些服务允许真实交付补丁"(建分支/提 MR 的范围),
+     * 而回放是强制 dry-run 的验证动作(不推卡片/不建分支/不提 MR/不记案例),
+     * 拿交付灰度的闸门去限制验证范围, 会把台账里最大的样本池(order-service 32 条)
+     * 白白挡在外面。off 仍然一票否决: 那是"本工程根本不跑补丁链路"的总开关。
+     */
+    public boolean shouldReplay(boolean diagnosisPresent, boolean patchReady) {
+        return !props.getPatch().off() && diagnosisPresent && patchReady;
+    }
+
+    /**
      * 执行补丁链路。模式三态: dry-run 走到审查为止(报告披露 gate 结果, 不碰远端);
      * full 走到 MR; off 时本方法不该被调到(shouldAttempt 已挡)。
      *

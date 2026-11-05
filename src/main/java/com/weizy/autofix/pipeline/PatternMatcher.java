@@ -33,9 +33,27 @@ public class PatternMatcher {
             return Optional.empty();
         }
         library.recordLookup();
-        String key = agg.getLast().getExceptionType() + "#" + anchor;
-        Optional<Pattern> hit = library.byKey(key);
+        Optional<Pattern> hit = byAnchor(agg, anchor);
         hit.ifPresent(library::recordHit);
         return hit;
+    }
+
+    /**
+     * 只读匹配(T3 补丁回放用): 命中口径与 match() 完全一致, 但**不计 lookups/matches**。
+     *
+     * 命中率是生产链路的可见性指标(入日报, 也是 V2.3 免审准入的参考):
+     * 回放是人为触发的验证, 一次批量回放十几条就能把分母灌大, 让人误判模式库的真实覆盖度。
+     */
+    public Optional<Pattern> matchReadOnly(FingerprintAggregator.AggregatedError agg) {
+        if (!library.enabled()) {
+            return Optional.empty();
+        }
+        String anchor = agg.anchorKey();
+        return anchor == null ? Optional.empty() : byAnchor(agg, anchor);
+    }
+
+    /** pattern_key 口径: 异常类型#类全名#方法(与指纹锚点同一套 locationKey) */
+    private Optional<Pattern> byAnchor(FingerprintAggregator.AggregatedError agg, String anchor) {
+        return library.byKey(agg.getLast().getExceptionType() + "#" + anchor);
     }
 }
