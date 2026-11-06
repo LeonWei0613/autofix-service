@@ -34,6 +34,7 @@ public class AutoFixProperties {
     private Grading grading = new Grading();
     private Mr mr = new Mr();
     private Transiency transiency = new Transiency();
+    private Pipeline pipeline = new Pipeline();
 
     /** logstore -> 本地仓库路径, 代码上下文源(只读) */
     private Map<String, String> repos = new LinkedHashMap<>();
@@ -188,6 +189,29 @@ public class AutoFixProperties {
         private int pullIntervalMinutes = 30;
         /** @Scheduled fixedDelay 毫秒 */
         private long fixedDelayMs = 1800000;
+    }
+
+    /**
+     * 流水线级护栏。
+     *
+     * 为什么需要单独一段: patch.max-per-run 只管补丁链路(worktree/mvn/MR), 而**诊断与卡片
+     * 推送此前没有任何闸门**——processOne 里豁免/延迟确认/退避三道门之后, 每条新指纹都会
+     * 无条件跑一次 LLM 诊断并推一张钉钉卡片。接大流量 logstore 时这就是失控点。
+     */
+    @Data
+    public static class Pipeline {
+        /**
+         * 每轮最多诊断几条(建上下文 + 调 LLM + 推卡片); 超出的只累计台账计数, 顺延下轮。
+         *
+         * 这是**防失控护栏而非日常限流**: 实测 31 轮里每轮只有 1~3 个指纹, 日常根本碰不到。
+         * 它挡的是"接入新 logstore 首轮"这种爆发——doctor-service 一周 15873 行 ERROR,
+         * 8h 回看窗口一次性涌进来就是几十个新指纹, 每个约 90s 诊断 + 一张卡片,
+         * 单轮拖到 45 分钟且把钉钉群刷爆, 而**推送是不可逆的**(发出去的卡片收不回)。
+         *
+         * 设 10 而不是更小: 排序按命中次数降序, 预算太小会让低频问题长期排不上号(饥饿)。
+         * 真要日常触发, 说明信号源暴涨, 该看日志而不是调大这个值。
+         */
+        private int maxDiagnosePerRun = 10;
     }
 
     /**

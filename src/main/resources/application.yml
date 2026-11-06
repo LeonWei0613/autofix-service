@@ -19,7 +19,18 @@ autofix:
     # 第一期范围(2026-10-20 定): cloud 系 + order-service + passport-service + data-service。
     # 实测近 24h 真实 ERROR: order-service 6153 / passport-service 约30 / cloudonlineapi 1 / data-service 0。
     # appserver(4451/24h)按决策不进第一期: 历史遗留问题多, 等模式跑通后再扩。
-    logstores: cloudonlineapi,cloudmanageapi,cloudframeworkapi,cloudreportapi,order-service,passport-service,data-service
+    #
+    # 2026-11-06 扩容第一步: 加 chat-service(近 7 天 3479 行 ERROR)。背景是信号源与补丁白名单
+    # 错位——近 22h 唯一有活水的是 order-service(支付链路, 既不在 include-services 内、
+    # 进来也必撞敏感包底线), 而 cloud 四服务零新错误, 连续 31 轮调度零 LLM 调用。
+    # 本 project 共 60 个 logstore 只接了 7 个, 候选按"量大+格式兼容+敏感包风险低"排序:
+    # doctor-service 15873 / wechat-service 14816 / openapi 10352 / appserver 7204 / chat-service 3479。
+    # 先接量最小的 chat-service 试水(而非直接上 doctor-service): 首轮指纹质量、敏感包命中率、
+    # 机器 IP 是否落在 env.ip-filters 网段内都是未知数, 拿小流量验证比拿 4.6 倍流量赌一把便宜。
+    # dev/test 环境(testb-xiaolu-logback)已核查否决: 6 个 logstore 里 4 个是新格式无文件行号
+    # (parse() 直接返回 null), 能解析的 86% 是 Thrift RPC 连接失败(下游未部署, 改代码修不了),
+    # 全量 7 天净可修指纹 = 1 个, 比生产池差一个数量级。
+    logstores: cloudonlineapi,cloudmanageapi,cloudframeworkapi,cloudreportapi,order-service,passport-service,data-service,chat-service
     # passport-service: " ERROR " 短语命中 2979/24h 里 99% 是 WARN(login error 等业务提示),
     #   靠 SlsErrorPuller.parse() 的级别二次校验挡掉, 实际入台账的只有个位数。
     # data-service: 日志 pattern 与其它服务不同(无 [文件:行号] 段), 当前 parse() 解析不了;
@@ -54,6 +65,10 @@ autofix:
     # logstore 名带连字符、目录带下划线; key 必须与 logstore 名一致(按 logstore 名反查 repos)
     passport-service: /Users/weizy/IdeaProjects/passport_service
     data-service: /Users/weizy/IdeaProjects/data-service
+    # logstore 名带连字符、目录带下划线(chat_service), 与 order-service/passport-service 同构。
+    # 只建映射不进 patch.include-services: 本轮只要"诊断+卡片"的产量,
+    # 补丁链路等指纹质量与敏感包命中率看清楚再开——接进来就建分支提 MR 是不可逆的
+    chat-service: /Users/weizy/IdeaProjects/chat_service
     # appserver logstore 对应仓库(artifactId=app_server, logback 输出 logs/appserver*.log)。
     # 源码根是 legacy 的 src/com/... 而非 src/main/java; 路径取自 git ls-tree, 该布局可正常定位。
     # appserver: /Users/weizy/IdeaProjects/xiaoluyy_server
@@ -257,6 +272,17 @@ autofix:
   schedule:
     pull-interval-minutes: 30
     fixed-delay-ms: 1800000
+
+  # ============ 流水线护栏 ============
+  pipeline:
+    # 每轮最多诊断几条(建上下文+调 LLM+推卡片), 超出的只累计台账计数并顺延下轮。
+    # 与 patch.max-per-run 无关: 那个只管补丁链路(worktree/mvn/MR), 管不到诊断与推送。
+    # 定位是**防失控护栏而非日常限流**: 实测 31 轮里每轮只有 1~3 个指纹, 日常碰不到。
+    # 它挡的是接入新 logstore 首轮的爆发: 8h 回看窗口一次性涌入几十个新指纹,
+    # 每个约 90s 诊断 + 一张卡片, 单轮拖到 45 分钟且把钉钉群刷爆(推送不可逆)。
+    # 不设更小的值: 排序按命中次数降序, 预算太小会让低频问题长期排不上号(饥饿)。
+    # 触发时会出 WARN; 持续触发说明信号源量级已超单轮处理能力, 该看日志而不是调大这个值。
+    max-diagnose-per-run: 10
 
 logging:
   level:

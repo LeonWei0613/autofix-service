@@ -107,9 +107,13 @@ public class AutoFixPipeline {
             int reviewFailed = 0;
             int patchAborted = 0;
             int observed = 0;
+            int deferred = 0;
             // 轮级 token 汇总: 每条指纹是一个任务, 在 for 的 finally 里把任务结算累加进来
             TokenMeter.Tally roundTally = new TokenMeter.Tally();
             int patchBudget = props.getPatch().getMaxPerRun();
+            // 诊断预算: 与 patchBudget 同机制, 但管的是"建上下文+调 LLM+推卡片"这三件贵且
+            // 不可逆的事(patchBudget 只管补丁链路)。接入新 logstore 的首轮靠它兜底
+            int diagnoseBudget = props.getPipeline().getMaxDiagnosePerRun();
             // 规则 -> 命中事件数: 汇总卡与 /run/now 靠它回答"哪条豁免规则吞得最多"
             Map<String, Integer> exemptByRule = new LinkedHashMap<>();
             List<String> failedItems = new ArrayList<>();
@@ -117,7 +121,7 @@ public class AutoFixPipeline {
             // 观察态到期复查(事件处理之前): 归零的归档 TRANSIENT, 再现的升级正常链路。
             // 主动扫描而非等再现触发 —— 未再现的观察态才不会永远挂在台账里
             Map<String, Integer> transiencyReview = dryRun ? Map.of() : reviewDueObservations();
-            for (FingerprintAggregator.AggregatedError agg : aggs) {
+            for (FingerprintAggregator.AggregatedError agg : orderByDiagnosePriority(aggs)) {
                 // 任务级 token 计量的边界 = 一条指纹的处理。begin 时只有指纹(afNo 要等豁免/退避
                 // 判定之后才生成), 生成后由 processOne 内部 rename 补写。早退路径(豁免/退避/观察态)
                 // 一次 LLM 都不调, end() 对零调用静默, 不会刷出成百行 "0 tokens" 淹没真实消耗。
@@ -125,9 +129,15 @@ public class AutoFixPipeline {
                 // 工单继承本条的计数, 而那种错误在日志上完全看不出来
                 TokenMeter.begin(agg.getFingerprint());
                 try {
-                    Result r = processOne(agg, dryRun, patchBudget);
+                    Result r = processOne(agg, dryRun, patchBudget, diagnoseBudget);
                     if (r.patternKey() != null) {
                         patternMatched++;
+                    }
+                    // 预算只在**真的跑了诊断**时扣减。豁免/延迟确认/退避/顺延四条早退路径
+                    // 一次 LLM 都没调, 让它们占名额等于把预算白送给噪声——实测有过连续 31 轮
+                    // 100% 被豁免吃光, 若在循环前预扣名额, 真出问题时一条都诊断不了
+                    if (r.outcome() == Outcome.PUSHED || r.outcome() == Outcome.DRY_RUN) {
+                        diagnoseBudget--;
                     }
                     if (r.patchResult() != null && r.patchResult().attempted()) {
                         patchBudget--; // mvn compile 分钟级: 单轮限额是防整轮被拖死的硬护栏
@@ -144,6 +154,7 @@ public class AutoFixPipeline {
                         case PUSHED -> pushed++;
                         case DEDUPED -> deduped++;
                         case OBSERVED -> observed++;
+                        case DEFERRED -> deferred++;
                         case EXEMPTED -> {
                             exempted++;
                             exemptedEvents += agg.getCount();
@@ -163,6 +174,13 @@ public class AutoFixPipeline {
                 }
             }
             warnIfExemptionSwallowsTooMuch(events.size(), exemptedEvents, exemptByRule);
+            if (deferred > 0) {
+                // 与豁免超阈值同级告警: 触发即意味着信号量超出单轮处理能力,
+                // 要么是新接了大流量 logstore, 要么线上真在批量出错——两种都得有人看
+                log.warn("本轮 {} 个指纹因诊断预算用尽被顺延(上限 {}), 未建上下文/未调 LLM/未推卡片; "
+                                + "若持续出现说明信号源量级已超单轮处理能力",
+                        deferred, props.getPipeline().getMaxDiagnosePerRun());
+            }
             // 状态自动推进必须在游标落盘前: 一旦 saveCursor 成功而推进失败,
             // 下一轮的 last_seen 已经刷新, 静默阈值会被推远, 问题永远转不成 SILENT
             Map<String, Integer> autoStatus = dryRun ? Map.of() : advanceResolveStatus(events.size());
@@ -181,6 +199,10 @@ public class AutoFixPipeline {
             summary.put("failed", failed);
             if (observed > 0) {
                 summary.put("observed", observed);
+            }
+            if (deferred > 0) {
+                summary.put("deferred", deferred);
+                summary.put("diagnoseBudget", props.getPipeline().getMaxDiagnosePerRun());
             }
             if (!transiencyReview.isEmpty()) {
                 summary.put("transiencyReview", transiencyReview);
@@ -243,7 +265,11 @@ public class AutoFixPipeline {
         }
     }
 
-    enum Outcome {PUSHED, DEDUPED, EXEMPTED, DRY_RUN, OBSERVED}
+    /**
+     * DEFERRED: 诊断预算用尽被顺延(未建上下文/未调 LLM/未推卡片)。与 DEDUPED 分开记:
+     * 前者是"还没轮到", 后者是"轮到了但按退避不该再提醒", 混在一起就看不出预算到底够不够用。
+     */
+    enum Outcome {PUSHED, DEDUPED, EXEMPTED, DRY_RUN, OBSERVED, DEFERRED}
 
     /**
      * 推送决策。把"要不要推"与"推完是什么状态"一次算完,
@@ -255,7 +281,25 @@ public class AutoFixPipeline {
     record Decision(boolean push, ResolveStatus status, int pushCount, String reason) {
     }
 
-    Result processOne(FingerprintAggregator.AggregatedError agg, boolean dryRun, int patchBudget) {
+    /**
+     * 诊断预算的分配顺序: 命中次数降序。
+     *
+     * 预算是稀缺资源, 让高频问题先拿——一轮里刷屏 200 次的空指针与只出现 2 次的边缘错误,
+     * 前者的修复价值显然更高。List.sort 是稳定排序, 同次数的保持聚合原序(即首次出现顺序)。
+     *
+     * 返回新 List 而不是原地排: aggs 是 aggregator 的产物, 就地改会连累调用方对顺序的假设,
+     * 也把"排序"这个纯策略动作藏进一个副作用里。
+     */
+    static List<FingerprintAggregator.AggregatedError> orderByDiagnosePriority(
+            List<FingerprintAggregator.AggregatedError> aggs) {
+        List<FingerprintAggregator.AggregatedError> ordered = new ArrayList<>(aggs);
+        ordered.sort(java.util.Comparator
+                .comparingInt(FingerprintAggregator.AggregatedError::getCount).reversed());
+        return ordered;
+    }
+
+    Result processOne(FingerprintAggregator.AggregatedError agg, boolean dryRun, int patchBudget,
+                      int diagnoseBudget) {
         // ① 豁免拦截。放在最前面: 命中就不建上下文、不调 LLM, 这两步是整条链路最贵的
         // (git 多引用逐个读文件 + 一次大模型调用)。试跑仍然跑匹配但不计数不改台账,
         // 否则无法验证"这条规则到底能不能拦住它"。
@@ -320,6 +364,20 @@ public class AutoFixPipeline {
             }
             log.info("[{}] 不推送({}), 仅累计 {} 次", agg.getFingerprint(), d.reason(), agg.getCount());
             return new Result(Outcome.DEDUPED, null, d.reason(), null, null);
+        }
+
+        // ③ 诊断预算闸门。刻意放在三道降噪门**之后**: 那三道是零成本的纯内存判定,
+        // 先让它们筛掉噪声, 预算只花在真要建新工单的指纹上。若放在最前面,
+        // 一整轮被豁免吃光的场景(实测连续 31 轮 100% 豁免)会把名额全部白占。
+        // 顺延不是丢弃: 老指纹照涨计数(bump 对新指纹是 no-op), 新指纹下轮仍在回看窗口内
+        // (lookback-minutes=480), 会重新聚合进来——除非它真的一次就不再出现, 那本来也不值得诊断。
+        if (diagnoseBudget <= 0) {
+            if (!dryRun) {
+                ledger.bump(agg.getFingerprint(), agg.getCount(), agg.getLastSeen());
+            }
+            log.info("[{}] 诊断预算用尽, 顺延下轮{}: 仅累计 {} 次, 未建上下文/未调 LLM/未推卡片",
+                    agg.getFingerprint(), dryRun ? "(试跑不计数)" : "", agg.getCount());
+            return new Result(Outcome.DEFERRED, null, "诊断预算用尽, 顺延下轮", null, null);
         }
 
         String afNo = dryRun ? reportWriter.nextDryRunNo() : nextFreeAfNo();
