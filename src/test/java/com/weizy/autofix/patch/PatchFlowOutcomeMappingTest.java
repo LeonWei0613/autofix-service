@@ -1,0 +1,185 @@
+package com.weizy.autofix.patch;
+
+import com.weizy.autofix.config.AutoFixProperties;
+import com.weizy.autofix.gitops.GitBranchOperator;
+import com.weizy.autofix.gitops.MrPublisher;
+import com.weizy.autofix.ledger.FixRecordStore;
+import com.weizy.autofix.ledger.Pattern;
+import com.weizy.autofix.ledger.PatternCaseStore;
+import com.weizy.autofix.llm.LlmDiagnosis;
+import com.weizy.autofix.pipeline.GradingDecider;
+import com.weizy.autofix.report.ReportWriter;
+import com.weizy.autofix.review.ReviewPipeline;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+/**
+ * 审查结果 -> 流水线 outcome 的映射测试(非 dry-run 路径, 与 PatchFlowDryRunBoundaryTest 互补)。
+ *
+ * 钉两件 2026-11-06 修掉的事:
+ * ① 原先映射是一个**两分支都返回 "REVIEW_FAILED" 的死三元**, 审查阶段的 REDLINE 被吞成
+ *   REVIEW_FAILED——与分级阶段(① 步)返回的 "REDLINE" 不一致, 同一语义两个 outcome,
+ *   日报统计与台账按 outcome 检索都会漏。
+ * ② INFRA_FAILED 不得记 pattern_case 的 REJECTED: 那张表统计的是"这类补丁被门禁拒了"
+ *   的成熟度信号(V2.3 AUTO 档门槛 = 每模式 ≥5 个 pattern_case 且回滚率 <20% 直接用它),
+ *   而环境故障时补丁从未被判定过, 记进去等于让工具链的锅永久拉低该 pattern 的可信度。
+ *
+ * 这里刻意用 pipelineDryRun=false: dry-run 下 recordCase 会提前返回, 断言"没记案例"
+ * 会平凡通过, 检不出真实回归。
+ */
+class PatchFlowOutcomeMappingTest {
+
+    private static final String DIFF = "--- a/Foo.java\n+++ b/Foo.java\n@@ -1 +1 @@\n-x\n+y\n";
+    private static final Path REPO = Path.of("/tmp/repo");
+    private static final Pattern PATTERN = new Pattern(
+            "java.lang.NullPointerException#com.xiaoluyy.demo.FooServiceImpl#doWork",
+            "空指针未判空", "NPE", "历史根因", "历史修复", Pattern.RiskLevel.SEMI,
+            List.of("compile"), false, Path.of("patterns/npe.md"));
+
+    private final AutoFixProperties props = new AutoFixProperties();
+    private final GradingDecider grading = mock(GradingDecider.class);
+    private final PatchGenerator generator = mock(PatchGenerator.class);
+    private final PatchApplier applier = mock(PatchApplier.class);
+    private final WorktreeManager worktrees = mock(WorktreeManager.class);
+    private final ReviewPipeline reviewPipeline = mock(ReviewPipeline.class);
+    private final GitBranchOperator branches = mock(GitBranchOperator.class);
+    private final MrPublisher mrPublisher = mock(MrPublisher.class);
+    private final FixRecordStore ledger = mock(FixRecordStore.class);
+    private final PatternCaseStore cases = mock(PatternCaseStore.class);
+    private final ReportWriter reportWriter = mock(ReportWriter.class);
+
+    private PatchFlow flow;
+
+    @BeforeEach
+    void setUp() {
+        // dry-run: 本文件只关心审查未过时的 outcome 与案例记录, 不该牵扯远端分支
+        props.getPatch().setMode("dry-run");
+        props.getPatch().setMaxReviewRounds(5);
+        when(grading.decide(any(), any())).thenReturn(new GradingDecider.Grade("SEMI", List.of()));
+        when(generator.generate(any(), any())).thenReturn(Optional.of(
+                new PatchGenerator.GeneratedPatch(DIFF, List.of("Foo.java"), 1)));
+        when(worktrees.ensure(anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
+        when(applier.apply(any(), anyString())).thenReturn(null);
+        flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
+                branches, mrPublisher, ledger, cases, reportWriter);
+    }
+
+    private void stubReview(ReviewPipeline.ReviewStatus status, String reason) {
+        when(reviewPipeline.review(any(), anyInt(), anyInt())).thenReturn(
+                new ReviewPipeline.ReviewOutcome(status, 1, List.of("compile⚙"), DIFF, reason));
+    }
+
+    private LlmDiagnosis diagnosis() {
+        LlmDiagnosis d = new LlmDiagnosis();
+        d.setRootCause("未判空");
+        d.setConfidence("high");
+        d.setPatch(DIFF);
+        return d;
+    }
+
+    private PatchFlow.PatchFlowResult run() {
+        return flow.run("AF-T", "svc", REPO, DIFF, Optional.of(PATTERN), diagnosis(), false);
+    }
+
+    // ==================== ① 死三元修复: 三种未过状态各有各的 outcome ====================
+
+    @Test
+    void reviewRedlineMapsToRedlineNotReviewFailed() {
+        stubReview(ReviewPipeline.ReviewStatus.REDLINE, "安全红线: 命中命令执行模式");
+
+        PatchFlow.PatchFlowResult r = run();
+
+        assertEquals("REDLINE", r.outcome(), "审查阶段的红线曾被死三元吞成 REVIEW_FAILED");
+        assertTrue(r.note().contains("安全红线"));
+    }
+
+    @Test
+    void reviewFailedKeepsItsOwnOutcome() {
+        stubReview(ReviewPipeline.ReviewStatus.REVIEW_FAILED, "编译失败");
+
+        assertEquals("REVIEW_FAILED", run().outcome());
+    }
+
+    @Test
+    void infraFailedHasItsOwnOutcome() {
+        stubReview(ReviewPipeline.ReviewStatus.INFRA_FAILED,
+                "审查环境故障(补丁质量未得到判定): 仓库根目录无 pom.xml");
+
+        PatchFlow.PatchFlowResult r = run();
+
+        assertEquals("INFRA_FAILED", r.outcome());
+        // 理由必须原样透出: 这是人工唯一能看到的"该修工具链"的信号
+        assertTrue(r.note().contains("仓库根目录无 pom.xml"), "实际: " + r.note());
+    }
+
+    // ==================== ② infra 不污染 pattern_case ====================
+
+    @Test
+    void infraFailureDoesNotRecordRejectedCase() {
+        stubReview(ReviewPipeline.ReviewStatus.INFRA_FAILED, "审查环境故障: no POM");
+
+        run();
+
+        verify(cases, never()).insert(anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void reviewFailureStillRecordsRejectedCase() {
+        // 对照组: 证明上一条不是平凡通过(dry-run 或 mock 没接上都会让 never() 白过)
+        stubReview(ReviewPipeline.ReviewStatus.REVIEW_FAILED, "编译失败");
+
+        run();
+
+        verify(cases).insert(eq(PATTERN.key()), eq("AF-T"), anyString(), eq("REJECTED"));
+    }
+
+    @Test
+    void redlineFromReviewStillRecordsRejectedCase() {
+        // 红线是真实的"补丁不该存在"结论, 属于成熟度信号, 与 infra 的语义差别正在于此
+        stubReview(ReviewPipeline.ReviewStatus.REDLINE, "安全红线");
+
+        run();
+
+        verify(cases).insert(eq(PATTERN.key()), eq("AF-T"), anyString(), eq("REJECTED"));
+    }
+
+    // ==================== 未过一律不碰远端 ====================
+
+    @Test
+    void noUnpassedReviewEverTouchesRemote() {
+        List<ReviewPipeline.ReviewStatus> unpassed = List.of(
+                ReviewPipeline.ReviewStatus.REVIEW_FAILED,
+                ReviewPipeline.ReviewStatus.REDLINE,
+                ReviewPipeline.ReviewStatus.INFRA_FAILED);
+        for (ReviewPipeline.ReviewStatus s : unpassed) {
+            stubReview(s, "理由");
+
+            PatchFlow.PatchFlowResult r = run();
+
+            assertNull(r.branchName(), s + " 不得有分支名");
+            assertNull(r.mrUrl(), s + " 不得有 MR");
+        }
+        verifyNoInteractions(branches, mrPublisher);
+        // worktree 必须清理: 审查没过就没有保留现场的价值, 留着会占盘并干扰下一次 ensure。
+        // 计数放在循环外: 三次 run 共应清理三次, 在循环里用默认 times(1) 第二轮就会假失败
+        verify(worktrees, times(unpassed.size())).remove("svc", REPO);
+    }
+}

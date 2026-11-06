@@ -21,6 +21,10 @@ public final class ProcessRunner {
     private static final int OUT_LIMIT = 200_000;
 
     public static final int EXIT_TIMEOUT = -1;
+    /** 读流/等待被中断(线程 interrupt) */
+    public static final int EXIT_INTERRUPTED = -2;
+    /** 进程根本没起成: 命令不存在(mvn/git 未装)或工作目录不存在 */
+    public static final int EXIT_LAUNCH_FAILED = -3;
 
     private ProcessRunner() {
     }
@@ -34,6 +38,15 @@ public final class ProcessRunner {
         public String tail() {
             String s = (stdout == null ? "" : stdout) + (stderr == null ? "" : stderr);
             return s.isBlank() ? "(无输出)" : s;
+        }
+
+        /**
+         * 命令根本没跑成(超时/中断/未装), 与"跑了但退出码非 0"是两回事。
+         * 前者意味着调用方的判据失效(不能据此判定补丁好坏), 后者才是真实结果。
+         * 负数均为本类自定的哨兵值, 真实进程退出码不会是负数。
+         */
+        public boolean notExecuted() {
+            return exit < 0;
         }
     }
 
@@ -66,10 +79,10 @@ public final class ProcessRunner {
             return new Out(p.exitValue(), truncate(out), truncate(err));
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-            return new Out(-2, "", "执行被中断: " + ex.getMessage());
+            return new Out(EXIT_INTERRUPTED, "", "执行被中断: " + ex.getMessage());
         } catch (Exception ex) {
             // 命令不存在(mvn/git 未装)/目录不存在都落这里, 调用方按"这一步不可用"降级
-            return new Out(-3, "", "命令执行失败: " + ex.getMessage());
+            return new Out(EXIT_LAUNCH_FAILED, "", "命令执行失败: " + ex.getMessage());
         }
     }
 

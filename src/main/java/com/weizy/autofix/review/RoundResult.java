@@ -29,6 +29,25 @@ public record RoundResult(Map<String, GateResult> results) {
         return results.values().stream().anyMatch(GateResult::redline);
     }
 
+    /** 本轮是否有 gate 判据失效(环境故障); 命中时 ReviewPipeline 立即终止不进修订轮 */
+    public boolean anyInfra() {
+        return results.values().stream().anyMatch(GateResult::infra);
+    }
+
+    /**
+     * 首个 infra finding(终止理由用)。
+     * 不取 allFindings().get(0): 同一轮里别的 gate 可能也失败了, 拿第一条会把
+     * "审查环境故障"的理由写成某个真实编译错误, 又变成误导。
+     */
+    public String firstInfraFinding() {
+        return results.values().stream()
+                .filter(GateResult::infra)
+                .filter(GateResult::hasFindings)
+                .flatMap(r -> r.findings().stream())
+                .findFirst()
+                .orElse("审查环境故障(未记录细节)");
+    }
+
     /** 本轮全部失败证据(fail/redline 的 findings; pass 的 note 不算——那是披露不是证据) */
     public List<String> allFindings() {
         List<String> out = new ArrayList<>();
@@ -42,16 +61,31 @@ public record RoundResult(Map<String, GateResult> results) {
         return out;
     }
 
-    /** 轮次摘要(报告用): 每个 gate 一行 ✓/✗/⛔ */
+    /** 轮次摘要(报告用): 每个 gate 一行 ✓/✗/⛔/⚙ */
     public String summary() {
         StringBuilder sb = new StringBuilder();
         results.forEach((name, r) -> {
             if (sb.length() > 0) {
                 sb.append(' ');
             }
-            sb.append(name).append(r.redline() ? "⛔" : r.passed() ? "✓" : "✗");
+            sb.append(name).append(symbol(r));
         });
         return sb.toString();
+    }
+
+    /**
+     * 单个 gate 的展示符号(AdminController 的人工重验渲染共用)。
+     * 抽成方法而不是两边各写一份三元: 符号语义漂了会让报告与接口对不上,
+     * 而 ⚙(判据失效) 一旦漏画就退化成 ✗, 人又会去查补丁。
+     */
+    public static String symbol(GateResult r) {
+        if (r.redline()) {
+            return "⛔";
+        }
+        if (r.infra()) {
+            return "⚙";
+        }
+        return r.passed() ? "✓" : "✗";
     }
 
     /**

@@ -95,7 +95,7 @@ public class PatchFlow {
      * @param diagnosis 本次 LLM 诊断(审查的对照基准; 显式传参而非线程状态,
      *                  全局可变状态会把两条并发工单的基准串线)
      * @return outcome 供流水线 Result 与日报统计: PATCHED / MR_CREATED / MR_FALLBACK /
-     *                 REVIEW_FAILED / REDLINE / ABORTED / SKIPPED
+     *                 REVIEW_FAILED / REDLINE / INFRA_FAILED / ABORTED / SKIPPED
      */
     public PatchFlowResult run(String afNo, String service, Path repoPath,
                                String rawPatch, Optional<Pattern> pattern,
@@ -144,9 +144,13 @@ public class PatchFlow {
                 review.evidence()));
         if (!review.passed()) {
             worktrees.remove(service, repoPath);
-            recordCase(pattern, afNo, patch, "REJECTED", pipelineDryRun);
-            return done(review.status() == ReviewPipeline.ReviewStatus.REDLINE
-                    ? "REVIEW_FAILED" : "REVIEW_FAILED", review.reason());
+            // INFRA_FAILED 不记 REJECTED: pattern_case 统计的是"这类补丁被门禁拒了"的成熟度
+            // 信号(V2.3 AUTO 档门槛直接用它), 而环境故障时补丁从未被判定过,
+            // 记进去等于让工具链的锅永久拉低该 pattern 的可信度
+            if (review.status() != ReviewPipeline.ReviewStatus.INFRA_FAILED) {
+                recordCase(pattern, afNo, patch, "REJECTED", pipelineDryRun);
+            }
+            return done(outcomeOf(review.status()), review.reason());
         }
 
         // ⑤ dry-run 模式到此为止: 分支/MR 是"碰远端"的分界线。
@@ -201,6 +205,21 @@ public class PatchFlow {
             return;
         }
         pattern.ifPresent(p -> cases.insert(p.key(), afNo, patch.radius(), outcome));
+    }
+
+    /**
+     * 审查状态 -> 流水线 outcome。
+     * 原先这里是一个两分支都返回 "REVIEW_FAILED" 的死三元, 审查阶段的 REDLINE 因此被吞成
+     * REVIEW_FAILED——与分级阶段(① 步)返回的 "REDLINE" 不一致, 同一个语义两个 outcome,
+     * 日报统计与台账检索都会漏。改成穷尽 switch: 将来加状态会编译不过, 而不是静默走 default。
+     */
+    private static String outcomeOf(ReviewPipeline.ReviewStatus status) {
+        return switch (status) {
+            case REDLINE -> "REDLINE";
+            case INFRA_FAILED -> "INFRA_FAILED";
+            // PASSED 到不了这里(调用点已被 !review.passed() 挡住); 列出只为穷尽 switch
+            case REVIEW_FAILED, PASSED -> "REVIEW_FAILED";
+        };
     }
 
     private PatchFlowResult done(String outcome, String note) {

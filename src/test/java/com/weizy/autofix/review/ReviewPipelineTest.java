@@ -20,6 +20,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -32,6 +33,10 @@ import static org.mockito.Mockito.when;
  * diff-checklist 是随机判定, compile/unit-test/security-scan 重跑零信息增量,
  * "连续两轮全绿"度量的是裁判方差而非补丁稳定性。这里同时钉死旋钮两端——
  * 配 2 时恢复旧的双轮要求, 配 <1 时按 1 处理(否则 greenStreak>=0 恒真会直接放行)。
+ *
+ * 第四类终止条件 infra(判据失效)单独一节: 它必须像 redline 一样立即终止, 但理由与
+ * 接手人完全不同(redline 找安全负责人, infra 找工具链)。把它当 fail 处理的代价是
+ * 白烧一轮 LLM 修订 + 将归因写成"LLM 无法修订"(AF-20261106-425 实测踩过的坑)。
  */
 class ReviewPipelineTest {
 
@@ -258,5 +263,75 @@ class ReviewPipelineTest {
         assertFalse(r.allPassed());
         assertTrue(r.allFindings().contains("[compile] 错误A"));
         assertEquals("compile✗", r.summary());
+    }
+
+    // ==================== infra(判据失效): 立即终止且不进修订轮 ====================
+
+    @Test
+    void infraTerminatesImmediatelyWithoutAskingLlmToRevise() {
+        // 核心回归针: 修订救不了"仓库没有 pom"。一旦进了修订轮, LLM 返回空就会被
+        // 记成"LLM 拒绝/无法修订(发现不可自动修复)", 把人引向补丁而不是工具链
+        ScriptedGate g = new ScriptedGate("compile")
+                .then(GateResult.infra("仓库根目录无 pom.xml"));
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
+        assertEquals(ReviewPipeline.ReviewStatus.INFRA_FAILED, out.status());
+        assertEquals(1, out.rounds());
+        assertTrue(out.reason().contains("环境故障"));
+        assertTrue(out.reason().contains("仓库根目录无 pom.xml"), "终止理由必须带上可行动的细节");
+        verifyNoInteractions(llmClient);
+    }
+
+    @Test
+    void infraDoesNotConsumeRoundBudget() {
+        // maxRounds=1 也得完整报出 infra: 不能因为轮数预算小而退化成"轮数达上限"
+        ScriptedGate g = new ScriptedGate("compile").then(GateResult.infra("mvn 不可用"));
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high"), 1, DEFAULT_MIN_GREEN);
+        assertEquals(ReviewPipeline.ReviewStatus.INFRA_FAILED, out.status());
+        assertTrue(out.reason().contains("mvn 不可用"));
+    }
+
+    @Test
+    void redlineTakesPrecedenceOverInfraInSameRound() {
+        // 同一轮两者共存时先报红线: 安全结论比工具链结论更该先被人看到。
+        // gate 链顺序故意把 infra 放前, 证明优先级靠的是判定而不是链序
+        ScriptedGate infra = new ScriptedGate("compile").then(GateResult.infra("no POM"));
+        ScriptedGate sec = new ScriptedGate("security-scan").then(GateResult.redline("命中命令执行模式"));
+        ReviewPipeline.ReviewOutcome out = pipeline(infra, sec).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
+        assertEquals(ReviewPipeline.ReviewStatus.REDLINE, out.status());
+        assertTrue(out.reason().contains("安全红线"));
+    }
+
+    @Test
+    void infraReasonPicksInfraFindingNotOtherGateFailure() {
+        // 同轮里另一个 gate 真的编译失败了: 终止理由必须取 infra 那条。
+        // 取 allFindings().get(0) 会把理由写成真实编译错误, 归因又错一次
+        ScriptedGate compile = new ScriptedGate("compile").then(GateResult.failOne("找不到符号 log"));
+        ScriptedGate test = new ScriptedGate("unit-test").then(GateResult.infra("there is no POM in this directory"));
+        ReviewPipeline.ReviewOutcome out = pipeline(compile, test).review(ctx("high"), 5, DEFAULT_MIN_GREEN);
+        assertEquals(ReviewPipeline.ReviewStatus.INFRA_FAILED, out.status());
+        assertTrue(out.reason().contains("there is no POM"));
+        assertFalse(out.reason().contains("找不到符号"), "不得拿别的 gate 的失败充当环境故障理由");
+    }
+
+    @Test
+    void summaryMarksInfraWithDistinctSymbol() {
+        // ⚙ 必须与 ✗ 区分开: 报告里两者长得一样的话, 人还是会去查补丁
+        ScriptedGate g = new ScriptedGate("compile").then(GateResult.infra("no POM"));
+        RoundResult r = pipeline(g).verifyOnce(ctx("high"));
+        assertTrue(r.anyInfra());
+        assertFalse(r.anyRedline());
+        assertFalse(r.allPassed());
+        assertEquals("compile⚙", r.summary());
+        assertEquals("no POM", r.firstInfraFinding());
+    }
+
+    @Test
+    void symbolPrecedenceKeepsRedlineStrongest() {
+        // 符号优先级: 红线 > 环境故障 > 通过/失败(一个 gate 只能有一个语义最强的标记)
+        assertEquals("⛔", RoundResult.symbol(GateResult.redline("x")));
+        assertEquals("⚙", RoundResult.symbol(GateResult.infra("x")));
+        assertEquals("✓", RoundResult.symbol(GateResult.pass()));
+        assertEquals("✓", RoundResult.symbol(GateResult.passWithNote("无对应测试类")));
+        assertEquals("✗", RoundResult.symbol(GateResult.failOne("x")));
     }
 }

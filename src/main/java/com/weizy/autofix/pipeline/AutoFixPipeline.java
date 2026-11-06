@@ -106,6 +106,9 @@ public class AutoFixPipeline {
             int mrCreated = 0;
             int reviewFailed = 0;
             int patchAborted = 0;
+            // 审查环境故障单独计数: 混进 reviewFailed 会让人以为"补丁质量不行",
+            // 而实际该修的是工具链(2026-11-06 多模块仓库无根 pom 事故)
+            int infraFailed = 0;
             int observed = 0;
             int deferred = 0;
             // 轮级 token 汇总: 每条指纹是一个任务, 在 for 的 finally 里把任务结算累加进来
@@ -147,6 +150,7 @@ public class AutoFixPipeline {
                         case "MR_CREATED" -> mrCreated++;
                         case "MR_FALLBACK" -> mrCreated++;
                         case "REVIEW_FAILED", "REDLINE" -> reviewFailed++;
+                        case "INFRA_FAILED" -> infraFailed++;
                         case "ABORTED", "SKIPPED" -> patchAborted++;
                         default -> { /* NONE: 未进补丁链路, 不计数 */ }
                     }
@@ -210,9 +214,10 @@ public class AutoFixPipeline {
             if (patternMatched > 0) {
                 summary.put("patternMatched", patternMatched);
             }
-            if (mrCreated > 0 || patched > 0 || reviewFailed > 0 || patchAborted > 0) {
+            if (mrCreated > 0 || patched > 0 || reviewFailed > 0 || patchAborted > 0 || infraFailed > 0) {
                 summary.put("patch", Map.of("patched", patched, "mrCreated", mrCreated,
-                        "reviewFailed", reviewFailed, "aborted", patchAborted));
+                        "reviewFailed", reviewFailed, "aborted", patchAborted,
+                        "infraFailed", infraFailed));
             }
             // 轮级 LLM 消耗: 零调用时不输出——豁免吃掉整轮的场景(实测有过 39/39 全豁免)
             // 不该多一行没信息量的汇总

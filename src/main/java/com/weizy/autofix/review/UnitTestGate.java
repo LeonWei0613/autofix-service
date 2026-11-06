@@ -26,6 +26,10 @@ import java.util.stream.Stream;
  *
  * 测试由绿变红(修复前能过的测试现在挂了)是方案标记 UNAUTO_FIXABLE 的信号,
  * 该信号由 ReviewPipeline 跨轮比对(本 gate 只报当前轮结果)。
+ *
+ * mvn 的执行位置复用 CompileGate.resolveMavenTarget(多模块仓库根目录无 pom)。
+ * 本 gate 与 CompileGate 必须定位到同一个 pom: 否则会出现"编译在 A 模块过了,
+ * 单测在 B 模块跑"的假结果。两处各写一份定位逻辑迟早会漂。
  */
 @Slf4j
 @Component
@@ -48,13 +52,22 @@ public class UnitTestGate implements Gate {
         if (testClasses.isEmpty()) {
             return GateResult.passWithNote("补丁涉及类无对应测试类, 跳过单测门禁");
         }
+        CompileGate.MavenTarget target = CompileGate.resolveMavenTarget(ctx.worktree(), ctx.patchText());
+        if (!target.resolved()) {
+            return GateResult.infra("单测判据失效: " + target.issue());
+        }
         String pattern = String.join(",", testClasses);
         Map<String, String> env = CompileGate.mavenEnv(props);
         ProcessRunner.Out out = ProcessRunner.run(ctx.worktree(), env, null,
                 props.getPatch().getTestTimeoutSeconds(),
-                "mvn", "-q", "test", "-Dtest=" + pattern);
+                "mvn", "-q", "-f", target.pom().get().toString(), "test", "-Dtest=" + pattern);
         if (out.ok()) {
             return GateResult.pass();
+        }
+        if (out.notExecuted()) {
+            // 超时/mvn 未装: 跑不成不等于测试不过(同 CompileGate 的口径)
+            return GateResult.infra("mvn 未执行完成(超时或 mvn 不可用, 非补丁问题): "
+                    + PatchGenerator.firstLines(out.tail(), 5));
         }
         return GateResult.failOne("增量单测失败(-Dtest=" + pattern + "): "
                 + PatchGenerator.firstLines(out.tail(), 5));

@@ -342,9 +342,12 @@ public class AdminController {
         RoundResult result = reviewPipeline.verifyOnce(ctx);
         // 报告追加(可回放纪律): 重验结论必须留痕在工单报告里
         StringBuilder sb = new StringBuilder("\n## 人工重验(gate 单轮)\n\n- 结果: ")
-                .append(result.anyRedline() ? "REDLINE" : result.allPassed() ? "全绿" : "有失败").append('\n');
+                .append(result.anyRedline() ? "REDLINE"
+                        // 环境故障必须与"补丁有失败"分开说, 否则人又去查补丁
+                        : result.anyInfra() ? "INFRA_FAILED(审查环境故障, 补丁质量未得到判定)"
+                        : result.allPassed() ? "全绿" : "有失败").append('\n');
         result.results().forEach((name, g) -> sb.append("- ").append(name)
-                .append(g.redline() ? " ⛔" : g.passed() ? " ✓" : " ✗").append(": ")
+                .append(' ').append(RoundResult.symbol(g)).append(": ")
                 .append(String.join("; ", g.findings())).append('\n'));
         reportWriter.appendSection(afNo, false, sb.toString());
         log.info("工单 {} 人工重验: {}", afNo, result.summary());
@@ -353,11 +356,15 @@ public class AdminController {
         out.put("branch", pi.get().branchName());
         out.put("allPassed", result.allPassed());
         out.put("anyRedline", result.anyRedline());
+        out.put("anyInfra", result.anyInfra());
         out.put("summary", result.summary());
         out.put("findings", result.allFindings());
-        out.put("hint", result.allPassed() && !result.anyRedline()
-                ? "gate 全绿。是否合入 MR 由人判断(诊断置信度 " + r.confidence() + ")"
-                : "仍有失败。继续修走 POST /admin/" + afNo + "/escalate?note=...");
+        // infra 单独给提示: 这时该修的是工具链, 拿去 escalate 只会把环境问题当补丁问题追
+        out.put("hint", result.anyInfra()
+                ? "审查判据失效(环境故障), 补丁未被否定: 先修工具链再重验, 不要按补丁失败处理"
+                : result.allPassed() && !result.anyRedline()
+                        ? "gate 全绿。是否合入 MR 由人判断(诊断置信度 " + r.confidence() + ")"
+                        : "仍有失败。继续修走 POST /admin/" + afNo + "/escalate?note=...");
         return out;
     }
 

@@ -55,7 +55,9 @@ public class ReviewPipeline {
     /**
      * @param maxRounds      轮数上限(调用方从配置取; /admin review 可覆盖)
      * @param minGreenRounds 通过所需的最少连续全绿轮数(调用方从配置取); <1 按 1 处理
-     * @return status: PASSED / REVIEW_FAILED / REDLINE(安全红线, 与失败区分——转人工理由不同)
+     * @return status: PASSED / REVIEW_FAILED / REDLINE(安全红线) / INFRA_FAILED(审查环境故障)
+     *                 后三者都转人工, 但理由与接手人不同: REVIEW_FAILED 要人改补丁,
+     *                 REDLINE 要人判定该不该修, INFRA_FAILED 要人修工具链(补丁本身未被否定)
      */
     public ReviewOutcome review(WorktreeContext ctx, int maxRounds, int minGreenRounds) {
         int minGreen = Math.max(1, minGreenRounds);
@@ -73,6 +75,15 @@ public class ReviewPipeline {
             if (r.anyRedline()) {
                 log.warn("[{}] 第 {} 轮触发安全红线, 终止转人工: {}", ctx.afNo(), round, r.allFindings());
                 return outcome(ctx, ReviewStatus.REDLINE, round, evidenceLog, currentPatch, "安全红线: " + r.allFindings().get(0));
+            }
+            // 判据失效不进修订轮: 修订救不了"仓库没有 pom", 白烧一轮 LLM 还会把归因写成
+            // "LLM 拒绝/无法修订", 把人引向补丁(实测 AF-20261106-425 就是这么被误判的)。
+            // 放在 anyRedline 之后: 同一轮两者共存时优先报红线——安全结论比工具链结论更该先被人看到
+            if (r.anyInfra()) {
+                log.error("[{}] 第 {} 轮审查判据失效(环境故障, 非补丁问题), 终止转人工: {}",
+                        ctx.afNo(), round, r.firstInfraFinding());
+                return outcome(ctx, ReviewStatus.INFRA_FAILED, round, evidenceLog, currentPatch,
+                        "审查环境故障(补丁质量未得到判定): " + r.firstInfraFinding());
             }
             if (r.allPassed()) {
                 greenStreak++;
@@ -164,7 +175,7 @@ public class ReviewPipeline {
         return new ReviewOutcome(status, rounds, List.copyOf(evidence), patch, reason);
     }
 
-    public enum ReviewStatus {PASSED, REVIEW_FAILED, REDLINE}
+    public enum ReviewStatus {PASSED, REVIEW_FAILED, REDLINE, INFRA_FAILED}
 
     /**
      * @param patch 审查结束时的最终补丁(可能与初始不同——经过修订); MR 用它而非初始版本
