@@ -56,13 +56,62 @@ public class PatchGenerator {
         }
         int plus = countPlusLines(text);
         // --check 在主仓库只读预演: 不写工作区、不动索引, 只回答"这个补丁在这棵树上能否干净应用"
+        boolean ignoreWs = props.getPatch().isApplyIgnoreWhitespace();
         GitCommand.Out out = GitCommand.runStdin(repoPath, text, props.getPatch().getGitTimeoutSeconds(),
-                "apply", "--check", "-");
+                applyArgs(true, ignoreWs));
         if (!out.ok()) {
             return failure("git apply --check 预校验失败: " + firstLines(out.tail(), 5)
-                    + " (上下文不匹配=补丁基线与 origin/master 已分叉)");
+                    + applyHint(out.tail(), ignoreWs));
         }
         return Optional.of(new GeneratedPatch(text, files, plus));
+    }
+
+    /**
+     * git apply 的参数。预校验(本类)与实际应用(PatchApplier)**必须共用这一份**:
+     * 两边容错口径一旦漂移, 就会出现"预校验放行但应用失败"(白建一次 worktree、白跑一次分级),
+     * 或者反过来"预校验拦掉了本可应用的补丁"(白白 ABORTED, 且报告把原因写成基线分叉误导人)。
+     * PatchApplier 类注释里"应用失败是异常路径(预校验同树必然通过)"这个前提, 就是靠这里成立的。
+     *
+     * @param check            true = 只预演不落盘(--check); false = 真正应用
+     * @param ignoreWhitespace true = 忽略上下文行的空白差异(--ignore-whitespace)
+     */
+    public static String[] applyArgs(boolean check, boolean ignoreWhitespace) {
+        List<String> args = new ArrayList<>(4);
+        args.add("apply");
+        if (ignoreWhitespace) {
+            args.add("--ignore-whitespace");
+        }
+        if (check) {
+            args.add("--check");
+        }
+        // 补丁从 stdin 读: 落临时文件会把未入库的补丁内容写进磁盘, 还多一处清理责任
+        args.add("-");
+        return args.toArray(String[]::new);
+    }
+
+    /**
+     * git apply 失败时给人看的归因提示。**三类失败必须分开说**, 混为一谈就是把人往错方向引
+     * (与编译门"环境故障被写成 LLM 拒绝修订"是同一个病):
+     * ① corrupt patch = 补丁**自身结构**损坏, 与仓库基线无关——多为 @@ 头声明的行数与块内实际
+     *    行数不符(2026-11-06 AF-20261106-425 hunk2 声明新侧 7 行、实际 6 行);
+     * ② 已开空白容错仍 does not apply = 不是缩进问题, 剩下两个已取证的候选: 上下文文字与基线
+     *    对不上, 或某个 @@ 块以 '+' 行结尾(块尾缺上下文行, git 严格模式一律拒);
+     * ③ 未开容错 = 空白差异仍在候选里, 按基线分叉处理。
+     *
+     * ② 里把"块尾缺上下文"列出来是实测结果: AF-425 两个 hunk 都以 '+' 行结尾, 补上 3 行尾随
+     * 上下文后**严格模式直接通过**; 而只加 --recount 仍失败。没有这一句, 报告会把人引去查基线。
+     */
+    static String applyHint(String gitOutput, boolean ignoreWhitespace) {
+        String s = gitOutput == null ? "" : gitOutput;
+        if (s.contains("corrupt patch")) {
+            return " (补丁自身结构损坏, 与仓库基线无关: 多为 @@ 头声明的行数与块内实际行数不符,"
+                    + " 也可能是缺行首 ' '/'-'/'+' 标记或末尾缺换行; 该逐行数 diff 本身, 不必去查基线)";
+        }
+        if (ignoreWhitespace) {
+            return " (已忽略上下文空白差异仍不匹配, 非缩进问题: 要么上下文文字与基线对不上,"
+                    + " 要么某个 @@ 块以 '+' 行结尾——块尾缺上下文行 git 会整条拒绝)";
+        }
+        return " (上下文不匹配=补丁基线与 origin/master 已分叉)";
     }
 
     private Optional<GeneratedPatch> failure(String reason) {

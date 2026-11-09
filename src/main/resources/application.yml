@@ -223,6 +223,13 @@ autofix:
     # "证据不足"直接否决(T3 5.3); revise 同样截断会让模型无法输出完整 diff。
     # 与 llm.max-input-chars 无关(那个只管诊断阶段的代码切片预算)。
     review-diff-chars: 12000
+    # git apply 是否忽略**上下文行**的空白差异(--ignore-whitespace)。预校验与实际应用共用
+    # 同一份参数(PatchGenerator.applyArgs), 两边口径必须一致, 否则会出现"预校验放行但应用失败"。
+    # 实测根因(2026-11-06 AF-20261106-425 字节级取证): 补丁路径与修复逻辑全对, 只因 LLM 把最后
+    # 两行上下文的缩进各少写 1 个空格(7 vs 8、3 vs 4)就被整条拒绝; 38 份历史快照里这类占 4 份。
+    # 放宽的边界: 只影响上下文行的**匹配**, '+' 行仍逐字插入, 不改写补丁内容。代价是理论上可能
+    # 匹配到"空白不同但形状相同"的另一处, 由后续 compile/unit-test 门兜住。设 false 即恢复严格匹配。
+    apply-ignore-whitespace: true
     # 被治理工程 JDK 目录; 空=继承本进程 JAVA_HOME(autofix 与被治理工程同为 JDK21)。
     # mvn 脚本 JAVA_HOME 空时会用 brew 最新 JDK, Lombok 静默失效满屏找不到符号(V2.1 实测坑)
     java-home: ""

@@ -54,25 +54,34 @@ public class DiagnosisPromptBuilder {
                证据支持则按它收敛结论并照实引用; 证据与之冲突必须以本次证据为准,
                并在 root_cause 末尾注明"与历史模式结论不符及差异点"。禁止不经证据比对直接照抄模板。
             7. patch 字段格式契约(unified diff): 顶层 patch 交给 git apply 消费, 格式不符即整条作废。
-               - 每个改动文件一组文件头, 路径用"代码上下文"切片标题里给出的**仓库内相对路径**
-                 (不加仓库名、不加绝对路径前缀):
+               - 每个改动文件一组文件头, 路径**逐字照抄**"代码上下文"切片标题里给出的仓库内相对路径:
+                 不加仓库名、不加绝对路径前缀, 也**不得删掉任何一段**——多模块仓库的切片标题自带
+                 模块目录前缀(形如 chat-service/src/main/java/...), 丢掉它 git apply 会报 does not exist:
                  --- a/<相对路径>
                  +++ b/<相对路径>
                  @@ -<原文件起始行>,<原块行数> +<新文件起始行>,<新块行数> @@
                - 行号推算: 切片标题写明"从第 N 行起", 即切片第 1 行 = 原文件第 N 行, 据此算 @@ 的起始行;
                  原块行数 = 上下文行数 + '-' 行数, 新块行数 = 上下文行数 + '+' 行数, 两个数必须与块内实际行数相符。
                - 上下文行(行首一个空格)必须从切片**逐字复制**(含缩进/制表符/中文注释), 改动点上下各留 3 行;
+                 缩进的空格数要与切片**完全一致**(少一个空格就会让整条补丁被拒);
+                 切片里的**空行也是上下文行**, 必须照样输出一行(行首一个空格, 后面什么都不写);
+                 跳过它就会让上下文与文件对不上、整条补丁被拒(AF-20261106-425 第 6 次回放的实际死因);
+                 **每个 @@ 块的最后一行必须是上下文行, 不能是 '+' 行**: 块尾缺上下文时 git apply 会整条拒绝
+                 (只有改动正好落在文件末尾才例外)——2026-11-06 AF-20261106-425 的两个 hunk 全部因此被拒;
                  不得改写、重排、用省略号代替, 否则 git apply 会因上下文不匹配而失败。
                - 只改与根因直接相关的最小范围; 同文件多处改动写多个 @@ 块; 不要顺手重构、不要改无关格式。
                - 不得提交: .sql 文件 / DDL / 写库 DML / pom.xml 等构建文件(会被安全红线拦下)。
                  这类修复请把 SQL 与说明写进 suggestions[].patch, 顶层 patch 留空字符串。
                - patch 是 JSON 字符串: 内部换行必须转义成 \\n, 不得出现真实换行(否则整个 JSON 解析失败, 诊断作废)。
                - patch 值里的双引号与反斜杠同样必须转义: JSON 解析失败会连根因分析一起丢掉, 比不出补丁更糟。
-               - 格式示例(每行行首的 ' ' / '-' / '+' 是 diff 的组成字符, 不是缩进; 示例本身的左侧排版缩进不要输出):
-                 --- a/src/main/java/com/x/order/OrderServiceImpl.java
-                 +++ b/src/main/java/com/x/order/OrderServiceImpl.java
-                 @@ -40,4 +40,7 @@
+               - 格式示例(取自多模块仓库: 路径首段 order-service 就是上面说的模块目录, 单模块仓库的切片
+                 标题没这一段, 照抄不要自己补。每行行首的 ' ' / '-' / '+' 是 diff 的组成字符, 不是缩进; 示例本身的左侧排版缩进不要输出):
+                 --- a/order-service/src/main/java/com/x/order/OrderServiceImpl.java
+                 +++ b/order-service/src/main/java/com/x/order/OrderServiceImpl.java
+                 @@ -40,8 +40,11 @@
+                      @Override
                       public void submit(Order order) {
+                          long start = System.currentTimeMillis();
                  -        mapper.insert(order);
                  -        log.info("submitted");
                  +        if (order == null) {
@@ -80,6 +89,8 @@ public class DiagnosisPromptBuilder {
                  +        }
                  +        mapper.insert(order);
                  +        log.info("submitted: {}", order.getId());
+                          metrics.record("order.submit", System.currentTimeMillis() - start);
+                          eventPublisher.publishEvent(new OrderSubmittedEvent(order.getId()));
                       }
             """;
 

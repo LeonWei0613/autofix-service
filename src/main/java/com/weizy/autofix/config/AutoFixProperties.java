@@ -338,6 +338,20 @@ public class AutoFixProperties {
         private int compileTimeoutSeconds = 300;
         private int testTimeoutSeconds = 600;
         private int gitTimeoutSeconds = 60;
+        /**
+         * git apply 是否忽略**上下文行**的空白差异(--ignore-whitespace)。默认 true。
+         *
+         * 2026-11-06 AF-20261106-425 回放的字节级取证: 补丁的修复逻辑与目标文件路径全对,
+         * 只因为 LLM 把最后两行上下文的缩进各少写 1 个空格(7 vs 8、3 vs 4)就被 git apply
+         * 整条拒绝。38 份历史回放快照里"上下文不匹配"占 4 份(≈10%)。
+         *
+         * 放宽的边界必须说清: 该标志只影响**上下文行的匹配**, '+' 行仍逐字插入——它不会改写
+         * 补丁内容, 只是不再因为空白差异拒绝落盘。代价是理论上存在"匹配到空白不同但形状相同的
+         * 另一处"的错位风险, 由后续 compile / unit-test 门兜住。
+         *
+         * 设 false 即恢复严格匹配, 无需改代码(与 max-diagnose-per-run 同样的回滚口径)。
+         */
+        private boolean applyIgnoreWhitespace = true;
     }
 
     /** 分级判定(V2.2): 对象是补丁 diff 的性质, 不是问题类型(方案决策 2) */

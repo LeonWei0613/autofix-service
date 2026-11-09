@@ -27,12 +27,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class DiagnosisPromptContractTest {
 
-    private static final String EXAMPLE_PATH = "src/main/java/com/x/order/OrderServiceImpl.java";
+    private static final String EXAMPLE_PATH = "order-service/src/main/java/com/x/order/OrderServiceImpl.java";
 
     /**
      * prompt 第 7 条的格式示例: 按**整行**定位后连续取到空行为止, 再去掉排版缩进。
      * 不能用 substring(indexOf(...)): 那样首行从 '---' 处截断、丢了缩进,
      * dedent 算出的最小缩进就成了 0, 示例原样返回后过不了任何行首对齐的门禁。
+     *
+     * ⚠ 用空行做终止符意味着**示例里永远不能出现空行上下文**(diff 里空行写成一个空格)。
+     * 两边夹击: 本方法会在空行处提前截断, 而 Java text block 又会把纯空格行的尾随空白吃掉
+     * (除非用 \s 转义)。所以"空行也是上下文行"这条只在规则里说, 不往示例里摆。
      */
     private static String exampleDiff() {
         String[] lines = DiagnosisPromptBuilder.SYSTEM_PROMPT.split("\n", -1);
@@ -91,6 +95,27 @@ class DiagnosisPromptContractTest {
         assertTrue(p.contains("给人看的自由文本"), "未区分 suggestions[].patch(展示用) 与顶层 patch(机器消费)");
     }
 
+    /**
+     * 2026-11-06 三类 ABORTED 的 prompt 侧成因。
+     *
+     * 一是路径: 规则 7 要求"用切片标题里给出的仓库内相对路径", 但格式示例给的是**不带
+     * 模块前缀**的单模块形状——示例与规则冲突时模型跟示例走, 于是丢了 chat-service/ 这一段
+     * (git apply 报 does not exist)。二是缩进: 上下文行少写 1 个空格就足以让整条补丁被拒。
+     * 三是块尾: 见 taughtExampleEndsWithTrailingContextAsTheRuleRequires。
+     * 三处的共同根因都是**示例与规则不一致**, 所以修的时候两边要一起钉。
+     */
+    @Test
+    void systemPromptTeachesModulePrefixAndExactIndentation() {
+        String p = DiagnosisPromptBuilder.SYSTEM_PROMPT;
+        assertTrue(p.contains("逐字照抄"), "路径规则未要求逐字照抄, 模型会自行增删路径段");
+        assertTrue(p.contains("不得删掉任何一段"), "未禁止删路径段, 多模块仓库会丢模块目录前缀");
+        assertTrue(p.contains("模块目录前缀"), "未点明多模块仓库的路径形状");
+        // 示例本身必须是多模块形状: 示例是模型最直接模仿的对象, 与规则冲突时模型跟示例走
+        assertTrue(p.contains("--- a/order-service/src/main/java/"), "格式示例仍是不带模块前缀的形状");
+        assertTrue(p.contains("单模块仓库的切片"), "未说明单模块仓库没这一段, 模型会给 cloud 系硬补前缀");
+        assertTrue(p.contains("少一个空格"), "未强调缩进空格数必须完全一致(AF-425 的实际失败原因)");
+    }
+
     @Test
     void taughtExamplePassesEveryConsumerFormatGate() {
         String diff = exampleDiff();
@@ -124,9 +149,76 @@ class DiagnosisPromptContractTest {
             }
         }
         assertNotNull(hunkHeader, "示例缺 @@ hunk 头");
-        assertEquals("@@ -40,4 +40,7 @@", hunkHeader.strip(), "示例 hunk 头与预期不符");
-        assertEquals(4, context + minus, "原块行数 != 上下文行数 + '-' 行数");
-        assertEquals(7, context + plus, "新块行数 != 上下文行数 + '+' 行数");
+        assertEquals("@@ -40,8 +40,11 @@", hunkHeader.strip(), "示例 hunk 头与预期不符");
+        assertEquals(8, context + minus, "原块行数 != 上下文行数 + '-' 行数");
+        assertEquals(11, context + plus, "新块行数 != 上下文行数 + '+' 行数");
+    }
+
+    /**
+     * 2026-11-06 AF-20261106-425 第 6 次回放的死因: 前四类结构缺陷(模块前缀/缩进/块尾上下文/
+     * hunk 计数)已全部消失, 但 LLM 把上下文里的一个**空行**跳过了(真实文件第 47 行是空行,
+     * 补丁的上下文从第 46 行直接接到第 48 行), 于是 git 报 patch does not apply :40。
+     *
+     * 实测定性: 把那一个空行补回去(并同步把 hunk 头的 8/13 改成 9/14)后, **严格模式 exit=0
+     * 直接通过**, 不需要 --ignore-whitespace / --recount / --unidiff-zero 中任何一个。
+     * 所以这一档不是 git 太严, 是补丁抄漏了行——修 prompt 而不是继续放宽 apply 门禁。
+     */
+    @Test
+    void systemPromptTeachesBlankContextLinesMustBeKept() {
+        String p = DiagnosisPromptBuilder.SYSTEM_PROMPT;
+        assertTrue(p.contains("空行也是上下文行"),
+                "未说明空行也得抄, 模型会把切片里的空行当作排版噪声跳过");
+        assertTrue(p.contains("行首一个空格, 后面什么都不写"),
+                "未给出空行在 diff 里的具体写法, 模型会输出 0 字符的空行");
+    }
+
+    /**
+     * 2026-11-06 AF-20261106-425 第 5 次回放的真凶: 两个 hunk **都以 '+' 行结尾**, 块尾没有上下文行。
+     *
+     * git apply 严格模式对"块尾零上下文且改动不在文件末尾"的 hunk 一律拒绝(实测: lead=1 trail=0
+     * -> exit=1 patch does not apply; 同一 hunk 补上尾随上下文 -> 严格模式 exit=0)。
+     *
+     * 规则 7 早就写了"改动点上下各留 3 行", 但**示例只给了 1 行**——示例与规则冲突时模型跟示例走
+     * (与"模块前缀"那一档同一个病), 于是 AF-425 两个 hunk 的前置上下文都恰好是 1 行。
+     * 所以这里同时钉住两件事: 规则得写硬, 示例得自己遵守。
+     */
+    @Test
+    void taughtExampleEndsWithTrailingContextAsTheRuleRequires() {
+        String p = DiagnosisPromptBuilder.SYSTEM_PROMPT;
+        assertTrue(p.contains("块的最后一行必须是上下文行"),
+                "未把'块尾必须是上下文行'写成硬规则, 模型会拿 '+' 行收尾");
+        assertTrue(p.contains("文件末尾"), "未说明唯一例外(改动落在文件末尾), 模型会以为总得硬凑上下文");
+
+        List<String> body = new ArrayList<>();
+        boolean inHunk = false;
+        for (String l : exampleDiff().split("\n", -1)) {
+            if (l.startsWith("@@")) {
+                inHunk = true;
+            } else if (inHunk && !l.isBlank()) {
+                body.add(l);
+            }
+        }
+        assertFalse(body.isEmpty(), "示例缺 hunk 体");
+        assertTrue(body.get(body.size() - 1).startsWith(" "),
+                "示例以 '+'/'-' 行收尾——教的正是要避免的形状: " + body.get(body.size() - 1));
+
+        int lead = 0;
+        for (String l : body) {
+            if (!l.startsWith(" ")) {
+                break;
+            }
+            lead++;
+        }
+        int trail = 0;
+        for (int i = body.size() - 1; i >= 0; i--) {
+            if (!body.get(i).startsWith(" ")) {
+                break;
+            }
+            trail++;
+        }
+        // 规则说"上下各留 3 行", 示例就得是 3/3: 示例比规则少, 模型就照示例少写(AF-425 实测 lead=1)
+        assertEquals(3, lead, "示例前置上下文不是 3 行, 与规则'上下各留 3 行'冲突");
+        assertEquals(3, trail, "示例尾随上下文不是 3 行, 与规则'上下各留 3 行'冲突");
     }
 
     @Test

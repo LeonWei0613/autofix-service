@@ -16,6 +16,8 @@ import java.nio.file.Path;
  *
  * 应用失败是异常路径(预校验同树必然通过): 发生即说明 worktree 基线与预校验时不同,
  * 属于流程 bug 或并发干扰, 直接终止该工单的补丁链路。
+ * "同树必然通过" 的前提是两边共用 PatchGenerator.applyArgs 拼参数——容错口径漂移
+ * (比如只给预校验加了 --ignore-whitespace)会让这个前提失效, 变成每次都白建一次 worktree。
  */
 @Slf4j
 @Component
@@ -30,7 +32,8 @@ public class PatchApplier {
     /** @return 失败原因; null = 应用成功 */
     public String apply(Path worktree, String patchText) {
         GitCommand.Out out = GitCommand.runStdin(worktree, patchText,
-                props.getPatch().getGitTimeoutSeconds(), "apply", "-");
+                props.getPatch().getGitTimeoutSeconds(),
+                PatchGenerator.applyArgs(false, props.getPatch().isApplyIgnoreWhitespace()));
         if (out.ok()) {
             return null;
         }
