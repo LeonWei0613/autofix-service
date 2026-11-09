@@ -71,6 +71,18 @@
 | autofix-service | `pipeline/AutoFixPipeline` | 加计数 | `infraFailed` 独立计数，进 summary 的 `patch` 块 |
 | autofix-service | `admin/AdminController` | 加渲染 | `/admin/{afNo}/review` 响应加 `anyInfra`；infra 单独给 hint；符号改用 `RoundResult.symbol` |
 
+**B2 阶段（补丁可应用性，详见 4.6）追加的改动点**：
+
+| 服务 | 文件/类 | 改动类型 | 说明 |
+|------|---------|---------|------|
+| autofix-service | `patch/PatchGenerator` | 新增方法 | `public static applyArgs(check, ignoreWhitespace)`：预校验与实际应用的**单一参数出口**；`static applyHint(gitOutput, ignoreWhitespace)`：三类失败分开归因 |
+| autofix-service | `patch/PatchApplier` | 改用共用参数 | 不再自己拼 `git apply` 参数，改调 `PatchGenerator.applyArgs(false, ...)` |
+| autofix-service | `config/AutoFixProperties` | 加配置项 | `patch.apply-ignore-whitespace`（默认 true，置 false 即恢复严格匹配，**无需改代码**） |
+| autofix-service | `application.yml` | 加配置 | `apply-ignore-whitespace: true` + 注释说明放宽的只是上下文匹配 |
+| autofix-service | `llm/DiagnosisPromptBuilder` | 修格式契约 | 三条硬规则（模块前缀逐字照抄 / 块尾必须是上下文行 / 空行也是上下文行）；示例从 1+1 上下文改成 3+3 并带模块前缀 |
+| autofix-service | `PatchApplyWhitespaceToleranceTest`（新建） | 新增测试 | 9 例：真实 worktree 上的空白容错对照 + ⑤ 段归因三分 |
+| autofix-service | `DiagnosisPromptContractTest`（追加） | 新增测试 | 11 例（+3）：示例计数自洽 / 示例块尾是上下文行且 lead=trail=3 / 空行规则已写入 prompt |
+
 ### 3.2 接口设计
 
 无新增接口。`POST /admin/{afNo}/review` 响应体新增字段：
@@ -122,9 +134,22 @@ LLM 只能返回空——白烧一轮 token，且返回值会被记成"发现不
 `resolveMavenTarget` 第一条规则就是"根有 pom 则用根"，不看补丁内容。
 cloud 系占台账绝大多数样本，不能为了修多模块而弄坏它。
 
+**决策 8（B2）：`git apply` 参数必须只有一个出口**
+预校验（`PatchGenerator`）与实际应用（`PatchApplier`）两处各自拼参数，容错口径一旦漂移就会出现
+「预校验放行但应用失败」（白建一次 worktree、白跑一次分级），或反过来「预校验拦掉了本可应用的补丁」
+（白白 ABORTED，且报告把原因写成基线分叉误导人）。`PatchApplier` 类注释里「应用失败是异常路径
+（预校验同树必然通过）」这个前提，就是靠 `applyArgs` 单一出口成立的。
+
+**决策 9（B2）：不加 `--unidiff-zero`，也不加 `--recount`**
+两者都能提高通过率，但都是**拿可观测性换通过率**：`--unidiff-zero` 移除 git 对改动位置的核心校验
+（零上下文时无法验证改到哪），`--recount` 放弃对 `@@` 头计数的校验（模型算错就不再报错）。
+4.6 的实证矩阵显示：补丁格式一旦正确，**严格模式不需要任何放宽就能过**（第 7 次四种模式全 exit=0）。
+所以正确方向是修 LLM 输出侧（prompt）或加机械校验器（待办 6），不是继续放宽 apply 门禁。
+`--ignore-whitespace` 是例外：它只放宽上下文匹配、`+` 行仍逐字插入，不削弱位置校验，且有配置项可回滚。
+
 ### 3.5 上线步骤
 
-1. 本地全量单测通过（144 → **170**，+26）
+1. 本地全量单测通过（144 → **170**（B3）→ **182**（B2），累计 +38）
 2. 重启服务，确认 profile=local、游标续跑正常
 3. 回放 AF-20261106-425 观察 outcome 是否不再出现 "no POM"
 4. 观察后续实跑轮 summary 里的 `patch.infraFailed`，长期为 0 才算修复生效
@@ -138,13 +163,20 @@ cloud 系占台账绝大多数样本，不能为了修多模块而弄坏它。
 
 ## 四、验证
 
-### 4.1 单元测试：144 → 170 全绿
+### 4.1 单元测试：144 → 170（B3）→ 182（B2）全绿
 
 | 新增测试文件/用例组 | 例数 | 钉住什么 |
 |---|---|---|
 | `CompileGateModuleResolutionTest`（新建） | 13 | 单模块用根 pom / 多模块取补丁首段 / 同模块多文件不误判跨模块 / 跨模块失效并列明模块名 / 模块无 pom / `pom.xml` 是目录不算文件 / 根级文件 / 解析不出文件 / diff 尾部时间戳不干扰 / infra 三态互斥 / 只有 `infra()` 能造出判据失效 |
 | `ReviewPipelineTest`（追加） | 6 | infra 立即终止且 `verifyNoInteractions(llmClient)` / 不消耗轮数预算 / 红线优先于 infra / 终止理由取 infra finding 而非别的 gate 失败 / `⚙` 符号 / 符号优先级 |
 | `PatchFlowOutcomeMappingTest`（新建） | 7 | 审查 REDLINE 映射为 `REDLINE`（死三元修复）/ 三种状态各有各的 outcome / infra 不记 REJECTED + 两个对照组 / 未过一律不碰远端且清理 worktree |
+
+B2 阶段追加（170 → 182，+12）：
+
+| 新增测试文件/用例组 | 例数 | 钉住什么 |
+|---|---|---|
+| `PatchApplyWhitespaceToleranceTest`（新建） | 9 | 真实 worktree 上的空白容错对照（缩进少 1 空格能救回）/ `applyArgs` 两调用点参数一致 / 配置项置 false 即恢复严格匹配 / ⑤ 段：`corrupt patch` 不得归因到基线 + 三类失败提示各归各类不串味 |
+| `DiagnosisPromptContractTest`（追加） | +3（共 11） | 示例 hunk 计数自洽（`@@ -40,8 +40,11 @@`）/ 示例块尾是上下文行且 lead=trail=3（与规则「上下各留 3 行」一致）/ 「空行也是上下文行」已写入 prompt 并给出具体写法 |
 
 ### 4.2 真实 worktree 端到端对照（确定性验证）
 
@@ -221,6 +253,160 @@ git worktree add --detach .autofix-wt/verify-chat origin/master   # 182e3797，�
 `pattern_case` 中该工单记录数为 **0**。回放的"不推卡片/不进 pattern_case/不写台账 patch 列"契约成立。
 期间 15:59 的实跑轮正常完成（`failed=0`，游标 15:22:57 → 15:59:54 续跑）。
 
+### 4.6 B2 补丁可应用性修复：第 5~7 次回放，卡点从「补丁不可应用」推进到「置信度」
+
+4.3 留下的 B2 经授权后实施两项改动（`git apply --ignore-whitespace` + 修 prompt 格式示例），
+实施过程中又发现并修掉两类缺陷。AF-20261106-425 累计 7 次回放的失败模式演进：
+
+| # | 时间 | outcome | 直接原因 | 归属 |
+|---|---|---|---|---|
+| 1 | 14:22 | REVIEW_FAILED | compile `no POM` | **B3 已修**（本文主体） |
+| 2 | 16:02 | ABORTED | 补丁路径缺 `chat-service/` 模块前缀 | **B2 已修**（prompt 示例） |
+| 3 | 16:09 | ABORTED | `corrupt patch at line 22` | 同第 5 次一类 |
+| 4 | 16:13 | ABORTED | 上下文缩进各少 1 空格 | **B2 已修**（`--ignore-whitespace`） |
+| 5 | 17:15 | ABORTED | `corrupt patch at line 30`：hunk2 声明新侧 7 行实际 6 行，且**两个 hunk 都以 `+` 行结尾** | **B2 已修**（示例 1+1→3+3、块尾硬规则） |
+| 6 | 18:23 | ABORTED | `patch does not apply :40`：**漏抄真实文件第 47 行的空行上下文** | 已补 prompt 规则，**本次未被验证**（见下） |
+| 7 | 18:50 | **REVIEW_FAILED** | 四 gate 全绿，卡在置信度 medium < high 的保守规则 | 卡点已转移至 B1（仓库版本陈旧） |
+
+**第 7 次的取证结果**（快照 `-185052.md`，补丁 25 行 / 2 个 hunk）：
+
+| 检查项 | hunk1 `@@ -38,7 +38,11 @@` | hunk2 `@@ -55,6 +55,8 @@` |
+|---|---|---|
+| 前置 / 尾随上下文 | 4 / 3 | 3 / 1 |
+| `@@` 计数自洽 | 旧 7==7、新 11==11 | 旧 6==6、新 8==8 |
+| 块尾是上下文行 | 是 | 是 |
+| 上下文逐字节比对真实文件 | 全部相符（0 处不符） | 全部相符（0 处不符） |
+| 空行上下文 | 0 | 0 |
+
+`git apply --check` 在严格 / `--ignore-whitespace` / `--recount` / `--unidiff-zero` 四种模式下**全部 exit=0**。
+第 2~5 次的四类结构缺陷（模块前缀、缩进、块尾缺上下文、hunk 计数）全部消失并保持。
+
+**gate 可信度复核**（本次专门做了，因为「假绿」正是本文要消灭的病）：
+
+- `compile✓` = **真绿**。日志时间线显示 gate 链只有 9.5 秒预算（LLM 净耗时 247907ms 占总耗时 257403ms 的
+  96.3%），而 chat-service 模块有 653 个源文件，据此怀疑是假绿。**实测复现推翻怀疑**：冷建 worktree
+  （无 `target/`）+ 应用同一补丁 + 同命令同环境跑 `mvn -q -f chat-service/pom.xml compile`
+  → **exit=0、耗时 7s、产出 767 个 class**。依赖全在本地 `.m2`，JDK 21 的 javac 足够快。
+- `unit-test✓` = **空过**。chat_service 全树无 `SendNotificationOPPOSTest.java`，`findTestClasses` 返回空
+  → `GateResult.passWithNote(...)` → `passed=true` → `RoundResult.symbol()` 仍渲染成 `✓`，`mvn test` 从未被调用。
+  即遗留待办 4 描述的情况，第 7 次依然存在。
+- `✓`/`✗`/`⚙` 的映射本身无误：`GateResult.pass()` 只在 `ProcessRunner.Out.ok()`（`exit==0`）时返回，
+  超时 / 中断 / 启动失败分别是 `-1`/`-2`/`-3` 哨兵 → `notExecuted()` → `infra`。
+
+**第 6 次那条「空行也是上下文行」规则本次未被验证**：真实文件第 47 行是空行，而第 7 次 hunk1 只覆盖
+38..44 行、hunk2 只覆盖 55..60 行，**都没有碰到空行**（第 6 次的 hunk1 是 40..47，含空行）。
+补丁能过是因为改动范围恰好避开，不是因为模型学会了抄空行。规则有效性仍待一次「改动点邻近空行」的样本。
+
+**git apply 的五条实证规则**（本阶段用 20 行干净 fixture 做控制变量矩阵 + 真实仓库复核得出，
+是 prompt 规则与 `applyHint` 归因的依据）：
+
+1. **每个 hunk 必须至少 1 行尾随上下文**，除非改动落在 EOF。`lead=1 trail=0` 在文件中部 → exit=1
+   `patch does not apply`；同一 hunk 移到 EOF（start=20）→ exit=0。**前置上下文行数不影响**（`lead=0 trail=1` → exit=0）。
+2. `--unidiff-zero` 能绕过第 1 条（所有 trail=0 情形 → exit=0），但它移除 git 的核心安全校验
+   （零上下文时无法验证改动位置）。**不该加**：第 7 次已证明补丁格式正确后严格模式无需任何放宽。
+3. `--recount` 不信任 `@@` 头计数、自行扫描推断，能把 exit=128 `corrupt patch` 修成 exit=0。
+4. `--ignore-whitespace` 只放宽**上下文行匹配**，`+` 行仍逐字插入，落盘时上下文行取原文件字节。
+5. `--ignore-whitespace` 还让 git 容忍「0 字符真空行」当作空行的上下文行。
+
+**hunk 新侧起始行是派生信息，不是阻塞因素**：声明 57、57+9=66、甚至 69 都能过（git 只在旧侧行号上匹配）。
+第 7 次 `git apply --verbose` 显示 `Hunk #2 succeeded at 59 (offset 4 lines)`，偏移由 git 自行吸收。
+
+**三类 `git apply` 失败必须分开归因**（`PatchGenerator.applyHint` 的三分，修的是我自己引入的误导）：
+
+| git 输出 | exit | 含义 | 该往哪查 |
+|---|---|---|---|
+| `corrupt patch at line N` | 128 | 补丁**自身结构**损坏，与仓库基线无关 | 逐行数 diff 本身（`@@` 声明 vs 块内实际行数） |
+| `patch does not apply`（已开容错） | 1 | 非缩进问题 | 上下文文字与基线对不上，或块尾缺上下文行 |
+| `patch does not apply`（未开容错） | 1 | 空白差异仍在候选里 | 按基线分叉处理 |
+| `does not exist` | 1 | 路径缺模块前缀 | 检查 `+++ b/` 行 |
+
+第 5 次回放时报告把 `corrupt patch` 写成「已忽略上下文空白差异仍不匹配：补丁内容与基线真的对不上」，
+把人引去查基线——与编译门「环境故障被写成 LLM 拒绝修订」是同一个病，已修并由
+`PatchApplyWhitespaceToleranceTest` 的 ⑤ 段两个测试钉住。
+
+### 4.7 必须如实纠正的两点
+
+1. **`--ignore-whitespace` 对 AF-20261106-425 完全无效**。它的阻塞点是「零尾随上下文」（第 5 次）与
+   「漏抄空行」（第 6 次），都不是空白差异。该改动确实救回了第 4 次那一档（真·缩进漂移，历史占比约 10%），
+   改动本身有价值，但**不能声称它修了 AF-425**。真正修好 AF-425 的是 prompt 侧的示例与规则。
+2. **上一轮「`--recount` 不能让补丁应用」的结论是坏 fixture 造成的误判**。当时用的 `target/rc-probe`
+   fixture 里，repo 的 `Pusher.java` 只有 8 行，而 fixture 想生成 `trail=3` 的 hunk，实际只能取到 2 行，
+   导致连「计数正确」的对照组也是 corrupt。改用 20 行干净 fixture 重做后：计数错（声明 99、实际 11）
+   无 `--recount` → exit=128 `corrupt patch at line 16`；**加 `--recount` → exit=0**。
+
+**共同教训**：示例与规则冲突时模型跟示例走。这是「缺模块前缀」「零尾随上下文」「hunk 计数错」三类偏差的
+共同根因——规则 7 早就写了「上下各留 3 行」「两个数必须与块内实际行数相符」，但旧示例只给 1 行，
+于是 AF-425 两个 hunk 的 lead 都恰好是 1。**修的时候必须规则与示例一起钉**，只改一边无效。
+
+### 4.8 换模型验证（2026-11-09）：新模型可用，但暴露出「置信度是模型自报的」这一结构性缺口
+
+背景：`qwen3.8-flash` 额度耗尽，配置换成 `qwen3.8-2.4t-a95b`。**两个文件都要改**——
+`application.yml`（随版本库）与 `application-local.yml`（被 `.gitignore` 第 9 行忽略）；
+服务以 `--spring.profiles.active=local` 启动，后者优先级更高，只改前者重启后仍会用没额度的旧模型。
+
+**新模型可用性：通过。** 日志 `logs/autofix-20261109-newmodel.log`：
+
+| 调用 | 线程 | tokens | 耗时 |
+|---|---|---|---|
+| 诊断 | `io-18090-exec-3`（手工回放） | 2873 in / 7930 out | 180459ms |
+| 诊断 | `scheduling-1`（定时轮） | 2879 in / 8024 out | 187010ms |
+| 审查 | `scheduling-1` | 1163 in / 1103 out | 29836ms |
+
+三次全部 `model=qwen3.8-2.4t-a95b`，**零超时、零额度错误**
+（对照：旧模型最后一次是 300973ms 撞上 `timeout-seconds: 300`，见 4.6 与遗留待办 3）。
+
+**但本次回放 outcome=ABORTED，原因与模型、与补丁都无关——是并发踩 worktree：**
+
+```
+note: worktree 建立失败: worktree 创建失败(origin/master): Preparing worktree (detached HEAD 182e3797)
+      | fatal: '/Users/weizy/IdeaProjects/.autofix-wt/chat-service' already exists
+```
+
+时间线（同一分钟内两条线在跑，`schedule.fixed-delay-ms: 1800000` 即 30 分钟一轮）：
+
+| 时刻 | 线程 | 事件 |
+|---|---|---|
+| 15:04:39.883 | `scheduling-1` | 诊断返回 |
+| 15:04:41.106 | `scheduling-1` | **worktree 就绪**（抢到目录） |
+| 15:04:53.854 | `io-18090-exec-3` | 诊断返回（手工回放） |
+| 15:04:55.394 | `io-18090-exec-3` | 建同名 worktree → `already exists` → ABORTED |
+
+事后核验目录已被清理、`git worktree list` 只剩主仓库，即失败方自己收了尾。
+
+**本次最重要的发现：客观证据一字未变，诊断置信度却从 medium 翻成了 high。**
+
+| | 第 7 次（11-06，flash） | 本次（11-09，2.4t-a95b） |
+|---|---|---|
+| 代码版本 | `origin/master@182e3797` 2026-07-28 | **同** |
+| 行号校验 | `行号对上 1/2 帧, 版本校验=false` | **同** |
+| `git fetch origin` | 失败降级 | 失败降级（本次是 Codeup **HTTP 500**） |
+| 报告标注 | ⚠ 堆栈行号未对上 | **同** |
+| **诊断置信度** | **medium** | **high** |
+
+代码级确认这不是巧合，而是设计缺口：
+
+- `DiagnosisPromptBuilder` 第 35 行：`"confidence": "high"|"medium"|"low" (依据证据充分度**自评**)`
+  —— 置信度是**模型自报**的，不是从证据推导出来的。
+- `LlmDiagnosis.confidenceLabel()` 只做字符串归一化（空→medium、含「高」或以 `high` 开头→high、
+  含「低」或以 `low` 开头→low），**没有任何客观封顶**：`CodeContextProvider` 算出的
+  `版本校验=false` 从不参与置信度计算。
+- `ReviewPipeline` 第 92 行：`if ("high".equals(ctx.diagnosis().confidenceLabel()))` → `PASSED`。
+
+三者连起来的后果：**换模型就能在不改变任何证据质量的前提下翻转 PASSED 判定。**
+
+而这一条恰好是 `minGreenRounds=1` 的安全论证支点。`ReviewPipeline` 类注释与 `AutoFixProperties:313`
+都写着「兜底改由三处承担：**confidence=high**、full 模式 MR 由人工点合并、pattern_case 积累成熟度」——
+即把「连续两轮全绿」放宽成「一轮」时，是拿 confidence=high 当护栏换来的。
+现在实测证明这根护栏**随模型漂移**，它不承重。
+
+风险敞口：当前 `patch.mode=dry-run`，且 full 模式下 MR 仍需人工点合并，所以**尚无实际危害**；
+但一旦切 full，一个更自信（或过度自信）的模型可以让「基线陈旧三个月、堆栈行号对不上」的补丁
+直接 PASSED 并提 MR。修法见遗留待办 10（未动）。
+
+**与本文主题的关系**：这和编译门那个 bug 是同一个病——**判据建立在会被误读的信号上**。
+编译门是把「环境没有 pom」读成「补丁编译失败」；这里是把「模型说自己有把握」读成「证据充分」。
+第四态 `infra` 的动机（决策 1、决策 5）同样适用于此：判据失效时要显式说出来，而不是让它伪装成通过。
+
 ## 五、问题记录
 
 **问题 1：SearchReplace 的模糊匹配把我 original_text 里的错字写进了文件，破坏了原本正确的注释**
@@ -235,6 +421,10 @@ git worktree add --detach .autofix-wt/verify-chat origin/master   # 182e3797，�
 - 根因：长段中文注释一次性写入时未回读校验
 - 解决：全部修正，并用 python 扫描确认 0 处 CJK 异常空格
 - 以后怎么避免：注释是给人看的排障依据，错字会误导；写完必须回读 diff 逐字核对
+- **复发（2026-11-09）**：写 4.8 与问题 9 时又把「绝不裸 checkout」打成「继不裸 checkout」，
+  与本条记录的是同一个错字。说明「写完回读」这条纪律在执行时仍会被跳过——
+  真正有效的检查是**机械扫描**而非自觉回读：
+  `grep -n "绍\|拄\|继不\|暂露\|迟旱" <file>`（本次就是靠它当场抓到的）。
 
 **问题 3：服务健康探针端口用错，得出过错误的"已停净"结论**
 - 现象：一直探 `8899`，实际服务监听 `18090`（`application.yml` 第 2 行），`/actuator/health` 未启用
@@ -248,9 +438,47 @@ git worktree add --detach .autofix-wt/verify-chat origin/master   # 182e3797，�
 - 解决：`.schema fix_record` 拿到真实列名后重查
 - 以后怎么避免：查 sqlite 前先 `.schema`；**且绝不用 `2>/dev/null` 吞掉报错**（上次正是它把列名错误伪装成"查询结果为空"，导致我误判 dry-run 违反契约写了台账）
 
+**问题 5：用 unicode 转义写中文，同一个错字连犯三次，并在修正时引入语法错误**
+- 现象：把 `绝`（U+7EDD）写成 `绍`（U+7ECD），导致 4 处「拒绍」；另一处把 `抄`（U+6284）写成 `拄`（U+62C4）。
+  修正时又多打一个 `)`，`mvn test` 报 `PatchGenerator.java:[112,64] 需要';'`
+- 根因：转写汉字时靠记忆拼码点，而 `绝`/`绍`、`抄`/`拄` 字形相近、码点相邻，错了看不出来
+- 解决：每次改完跑 `grep -rn "绍\|拄" src/` 全库扫描；编译错误读原行对比同类正确写法修正
+- 以后怎么避免：**写中文直接写汉字，不用 unicode 转义**；改完中文字符后必须过一道编译（编译器是唯一权威）
+
+**问题 6：验证脚本自己有 bug，两次报出假阳性结论**
+- 现象：① 校验 prompt 示例缩进时用 `lstrip(' ')`，把 diff 的行首标记空格也剥了，误报 6 处「缩进错」；
+  ② 分析 hunk 结构时用 `l[:1] in " +-"` 判定行类型，而空串的 `""[:1]` 是 `""`，**空字符串是任何字符串的子串**，
+  于是快照的排版空行被当成 hunk 体，误报 hunk2 `trail=0`、并让 `--recount` 被这个多余空行带偏而 exit=1
+- 根因：写校验脚本时没先拿已知正确的样本跑一遍（脚本本身未被测试）
+- 解决：重写脚本，只剥固定的 17 个排版空格、跳过文件头两行、用 `l[:1] in (" ","+","-")` 元组判定
+- 以后怎么避免：**验证工具本身也是待验证对象**。用它的结论去改产品代码前，先拿一个已知对/已知错的样本各跑一次
+
+**问题 7：lead/trail 分类器按「首个变更行前后」分类，误判了 hunk 结构**
+- 现象：AF-425 hunk1 的块体顺序是 CTX(1) → ADD×9 → CTX×4 → DEL → ADD，我把中段那 4 个 CTX 算成了尾随上下文，
+  得出「hunk1 结构正常」的错误结论，差点漏掉真因
+- 根因：把「上下文」当成一个整体计数，而 git 要的是**块尾连续的**上下文行
+- 解决：改为「从块尾往前数连续 CTX 行数」，一算就得到 trail=0
+- 以后怎么避免：涉及「位置敏感」的结构判定，定义要写在代码旁边（什么叫 lead、什么叫 trail）
+
+**问题 8：差点错过真因——Python `read_text` 默认开 universal newlines**
+- 现象：逐行比对说「补丁 old 侧 6 行与真实文件完全一致」但 git 仍失败，一度怀疑是 CRLF 被翻译掩盖了差异
+- 根因：`read_text` 会把 CRLF 翻译成 LF，字节级比对不能用它
+- 解决：改查行尾字节，实测 **0 个 CRLF、110 个裸 LF**，假设排除；真因是零尾随上下文
+- 以后怎么避免：做字节级取证时用 `read_bytes()`；先排除行尾差异再比对内容
+
+**问题 9：对含他人改动的工作区文件裸执行 `git checkout --`，把用户刚做的配置改动整份还原掉了**
+- 现象：审 diff 时发现 `application.yml` 有一处 `model: qwen3.8-flash → qwen3.8-2.4t-a95b` 不是我改的，
+  为了让 commit 只含自己的 hunk，直接 `git checkout -- src/main/resources/application.yml`；
+  用户的下一条消息才说明那是他自己换的模型配置（旧模型额度耗尽）——已经被我还原掉了
+- 根因：把「工作区里不是我改的」等同于「可以丢弃的」；**没先确认改动归属就执行了破坏性操作**
+- 解决：checkout 前恰好已把整份文件复制到 `/tmp/app-yml-full.bak`（这一步救了它），
+  用原生编辑工具按备份恢复那 2 行，`diff -q` + md5 双验证与备份完全一致（`25b93d2d…`）
+- 以后怎么避免：**要「只提交自己的 hunk」时用 `git add -p`，或先备份再操作，绝不裸 checkout**；
+  发现来源不明的改动，先问归属再决定处置——破坏性 git 操作（checkout/reset/clean）默认不可逆
+
 ## 六、遗留待办
 
-1. **B1：chat_service 用 HTTPS remote，`git fetch origin` 在非交互 shell 下必然失败**
+1. **B1（补丁链路的实质阻塞之一；2026-11-09 后不再是「唯一」，另见第 10 条）：chat_service 用 HTTPS remote，`git fetch origin` 在非交互 shell 下必然失败**
    已核实 `git remote -v` 为 `https://codeup.aliyun.com/.../chat_service.git`，
    而 cloudmanageapi / cloudonlineapi / order_service 用的是 SSH（`git@codeup.aliyun.com:...`）。
    后果：只能用陈旧的本地 `origin/master@182e3797`（**2026-07-28**，距今三个月），
@@ -258,27 +486,81 @@ git worktree add --detach .autofix-wt/verify-chat origin/master   # 182e3797，�
    修法极便宜（改 remote 为 SSH），但属于用户工作仓库的 git config，**未擅自改动**。
    这也是将来切 `patch.mode=full` 的硬阻塞（push 同样会失败）。
 
-2. **B2：LLM 补丁输出的三类格式偏差**（缺模块前缀 / diff 损坏 / 上下文缩进少 1 空格）
-   两个候选方向，都需决策后再动：
-   - `git apply --ignore-whitespace`：只放宽**上下文匹配**，新增行仍逐字插入，
-     可救「缩进少 1 空格」这类（历史占比约 10%）；属于放宽 apply 门禁的安全语义，需明确授权
-   - prompt 侧：`DiagnosisPromptBuilder` 第 72 行的格式示例是**不带模块前缀**的
-     `--- a/src/main/java/com/x/order/OrderServiceImpl.java`，而规则 7 要求"用切片标题里的仓库内相对路径"。
-     示例形状与规则冲突，疑似诱导模型丢掉模块前缀。可加一条多模块示例并把规则写死
+   **第 7 次回放把这一条从「影响诊断质量」升级成了「直接卡住整条链」**：
+   日志 `git fetch origin 失败(离线/凭证), 降级使用本地引用: remote: Codeup: 检查用户时出现异常`，
+   随后 `代码版本取 origin/master@182e3797 (行号对上 1/2 帧, 版本校验=false)` → 诊断置信度 **medium**
+   → 四 gate 全绿仍被保守规则判 REVIEW_FAILED。即补丁可应用性修完后，**AF-425 能否自动走完完全取决于这一条**。
 
-3. **`reviewFailed` 计数仍把 REDLINE 合并统计**（`AutoFixPipeline` 的 patch 汇总）
+2. **B2：已修（详见 4.6），残留一个未验证项**
+   已落地：`PatchGenerator.applyArgs` 单一出口（预校验与实际应用共用参数，杜绝口径漂移）、
+   `--ignore-whitespace`（配置项 `apply-ignore-whitespace` 即回滚杠杆）、prompt 三条硬规则
+   （模块前缀逐字照抄 / 块尾必须是上下文行 / 空行也是上下文行）、格式示例从 1+1 上下文改成 3+3 并带模块前缀、
+   `applyHint` 三分归因。
+   **残留**：「空行也是上下文行」这条规则至今未被任何一次回放验证过——第 6 次暴露了该缺陷，
+   第 7 次的改动范围恰好避开空行。需要一次「改动点邻近空行」的样本，或用单测直接构造该形状。
+
+3. **LLM 调用超时被误归因为「未产出有效诊断」（新发现，与本文主题同病）**
+   第 7 次回放的第一趟（18:39）耗时 300973ms 撞上 `llm.timeout-seconds: 300`，日志是
+   `ERROR LlmClient : LLM 调用失败: request timed out`，但 outcome 被记成
+   `NOT_ELIGIBLE` + note「LLM 未产出有效诊断, 补丁链路无从起跑」。
+   这是基础设施故障被写成能力问题：台账上会积累假的不合格率，而人会去查 prompt 与模型，方向完全错。
+   正是本文为编译门修的同一类病（`GateResult` 第四态 `infra` 的动机），只是漏了 LLM 这一环。
+   修法：`LlmClient` 区分「超时/网络故障」与「返回了但不可用」，前者走 INFRA 语义（可重跑），
+   后者才是 NOT_ELIGIBLE。**未动**：超出「两个便宜改动」的授权范围。
+
+4. **`reviewFailed` 计数仍把 REDLINE 合并统计**（`AutoFixPipeline` 的 patch 汇总）
    `PatchFlow` 侧的 outcome 已区分，但日报口径仍合并。本次只新增了 `infraFailed`，
    未拆分 REDLINE，避免一次改动动太多展示口径。
 
-4. **`unit-test` gate 长期空过**
+5. **`unit-test` gate 长期空过，且 `✓` 的渲染会误导人**
    `findTestClasses` 找不到对应测试类即 `passWithNote` 返回，`mvn test` 根本不被调用。
-   AF-425 就是这种情况（报告显示 `unit-test✓` 实为空过）。
-   这是设计上的降级（"没写测试"是存量事实，不该由本补丁背锅），但报告用 `✓` 呈现容易被误读为"测试跑过了"，
-   建议改为独立符号或在报告里显式写"未执行"。
+   AF-425 就是这种情况，**第 7 次回放已复核确认依然是空过**（chat_service 全树无 `SendNotificationOPPOSTest.java`）。
+   这是设计上的降级（"没写测试"是存量事实，不该由本补丁背锅），但 `passWithNote` 的 `passed=true`
+   会让 `RoundResult.symbol()` 渲染成 `✓`，而 note 只进 `allFindings()`、不进 `summary()`，
+   于是报告里只看到 `unit-test✓`，读起来像"测试跑过了"。建议：`symbol()` 为 `passWithNote` 单独给一个符号
+   （如 `○`），或在 `summary()` 里把 note 一并渲染出来。
+   注意与 `compile✓` 区分：后者经 4.6 实测复现确认是真绿。
 
-5. **切 `patch.mode=full` 的前置条件未满足**
+6. **候选（需授权）：在 `PatchGenerator` 里加本地 hunk 结构校验器**
+   `repoPath` 在手，可在调 git 之前把每个 hunk 的上下文与真实文件逐行比对，把
+   `patch does not apply :40` 这种密码式报错换成「hunk1 第 8 行上下文与文件第 47 行不符：
+   文件是空行，补丁写的是 `int statuesCode...`」。这是**更严格而非更宽松**的改动，零安全代价，
+   且能一次性覆盖已取证的全部五类偏差。
+   动机：prompt 里「计数必须相符」「上下各留 3 行」早就写了，模型仍然违反——**规则已在却不遵守，
+   说明修辞强化的边际收益有限，需要机械兜底**。属新组件，超出既有授权，**未动**。
+
+7. **切 `patch.mode=full` 的前置条件未满足**
    B1（HTTPS remote）会让 push 直接失败；`allowPush:false` 的风险也未排除。
    2026-11-05 已明确暂不切，本次不改变该决定。
+
+8. **`--recount` 可用作兜底，但本次未加**
+   4.6 已实证 `--recount` 能把 `corrupt patch`（exit=128）修成 exit=0，代价是放弃对 `@@` 头计数的校验。
+   第 7 次证明 prompt 侧修好后模型自己就能把计数写对，因此**暂不加**：
+   加了会掩盖「模型计数错」这一信号，等于把可观测性换成通过率。若后续统计显示计数错仍是主要死因，再评估。
+
+9. **worktree 路径只按 service 名派生，并发跑同一服务必然互踩（2026-11-09 实测撞上）**
+   详见 4.8。`.autofix-wt/<service>` 不含 afNo 或运行序号，定时轮（30 分钟一次）与手工回放重叠时，
+   后到的一方直接 `fatal: already exists` → ABORTED。
+   危害不止是这次失败：**若两条线时序再错开一点，A 建的 worktree 会被 B 的清理逻辑删掉**，
+   那时得到的是「补丁明明能应用却报 apply 失败」的假失败，比直接 fatal 难查得多。
+   而且这个 ABORTED 的 note 只说 worktree 建立失败，看不出是并发——**又一次归因缺失**。
+   修法：路径带 afNo + 运行序号，或对同一 service 加互斥锁；失败归因里补「疑似并发冲突」的识别。
+   临时规避：手工回放前先确认没有定时轮在跑（看日志最近一条 `scheduling-1` 的时间）。
+   **未动**：属新改动，超出本次授权。
+
+10. **（优先级不低于 B1）置信度是模型自报的，客观版本校验对它零约束——`PASSED` 门槛可被换模型翻转**
+   详见 4.8。同一份陈旧基线（`版本校验=false`、行号 1/2）下，flash 报 medium、`qwen3.8-2.4t-a95b` 报 high，
+   而 `ReviewPipeline` 判 PASSED 只看 `"high".equals(confidenceLabel())`。
+   这直接击穿了 `minGreenRounds=1` 的安全论证（`AutoFixProperties:313`、`ReviewPipeline:32` 都把
+   confidence=high 列为三处兜底之一）。
+   当前 `dry-run` + full 模式 MR 人工点合并，所以**尚无实际危害**；但它是切 full 的**新增硬前置**
+   （与 B1 并列，且不像 B1 那样一行配置就能修完）。
+   附带后果：B1 修好后基线变新、`版本校验` 可能转 true，但**不能拿「置信度上 high 了」当 B1 修好的证据**——
+   本次已证明不换基线只换模型也能上 high。验证 B1 要看的是日志里的 `行号对上 n/n 帧, 版本校验=true`。
+   修法二选一：① `版本校验=false` 时给 confidence 封顶（最高 medium）；
+   ② PASSED 条件改成「自报 high **且** 版本校验通过」。
+   推荐 ②：它把护栏从模型手里拿回代码手里，与第四态 `infra` 同思路（判据不能建立在会被误读的信号上）。
+   **未动**：改的是通过判据，必须先取得授权。
 
 ## 七、附：产物位置
 
@@ -288,3 +570,7 @@ git worktree add --detach .autofix-wt/verify-chat origin/master   # 182e3797，�
 | 回放快照报告（修复后 3 次） | `~/.autofix/reports/replay/AF-20261106-425-20261106-160209.md`（缺模块前缀）、`-160922.md`（diff 损坏）、`-161342.md`（上下文缩进偏差） |
 | 误归因化石（修复前） | `~/.autofix/reports/replay/AF-20261106-425-20261106-142230.md` |
 | 服务日志 | `logs/autofix-20261106-155936-compile-gate-fix.log` |
+| 第 5~7 次回放快照（B2 阶段） | `-171517.md`（块尾缺上下文 + hunk 计数错）、`-182302.md`（漏抄空行上下文）、**`-185052.md`（四 gate 全绿，卡置信度）** |
+| 第 5~7 次回放 JSON | `target/replay-AF-425-hunkctx.json`、`target/replay-AF-425-blankctx.json`（LLM 超时）、`target/replay-AF-425-blankctx2.json`（成功那次） |
+| B2 阶段服务日志 | `logs/autofix-20261106-182000-hunk-context.log`、`-183200-blank-ctx.log`（含 LLM 超时 ERROR）、**`-184700-llm600s.log`**（超时覆盖到 600s 后成功） |
+| 换模型验证（2026-11-09，见 4.8） | 日志 `logs/autofix-20261109-newmodel.log`（新模型零超时）、JSON `target/replay-AF-425-newmodel.json`（并发 ABORTED）、快照 `~/.autofix/reports/replay/AF-20261106-425-20261109-150455.md`（**confidence=high 而版本校验仍 false 的那份证据**） |
