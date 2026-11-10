@@ -671,10 +671,17 @@ worktree 就绪: /Users/weizy/IdeaProjects/.autofix-wt/chat-service-AF-20261109-
    动机：prompt 里「计数必须相符」「上下各留 3 行」早就写了，模型仍然违反——**规则已在却不遵守，
    说明修辞强化的边际收益有限，需要机械兜底**。属新组件，超出既有授权，**未动**。
 
-7. **切 `patch.mode=full` 的前置条件仍未满足（B1 修完只解掉了 fetch 这一半）**
-   B1 已把 remote 改成 SSH，但**只验证了 `fetch`**；full 模式要走的 `push` 与建 MR 的凭证链路都没跑过，
-   `allowPush:false` 的风险也未排除。第 10 条（客观闸）已落地，不再算 full 的前置。
-   2026-11-05 已明确暂不切，本次不改变该决定。
+7. **切 `patch.mode=full` 的前置条件已满足，且已完成首次受控交付（2026-11-10）**
+   原记「B1 修完只解掉了 fetch 这一半，full 模式要走的 push 与建 MR 的凭证链路都没跑过」——
+   **现已全部验证**：四个云仓库 `git push --dry-run` 全部 rc=0 且返回 `* [new branch]`；
+   `allowPush:false` 的顾虑排除（grep 证实它在本工程 `src/` 里根本不存在，是平台侧权限，只能真推验证）；
+   过程中发现并修掉 `cloudframeworkapi` 的 remote 仍是 HTTPS（与 B1 同病）。
+   并完成**首次真实端到端交付**：AF-20261109-335 → MR 310（`status=TO_BE_MERGED`、`NO_CONFLICT`、
+   `allRequirementsPass=true`），双基准分支与 cherry-pick 均正确。
+   **但常态化 full 仍未开启**：当前是 `mode=full` + `max-per-run=0`，语义为「只有人工显式触发
+   （`POST /admin/{afNo}/patch-deliver?confirm={afNo}`）才能碰远端」。已实测隔离有效：
+   翻 full 后的启动轮恰好处理了一条 `诊断=high` 的合格工单，结果零 worktree、零 push、零 MR。
+   详见《【需求】补丁链路人工交付通道与首次端到端MR》。
 
 8. **`--recount` 可用作兜底，但本次未加**
    4.6 已实证 `--recount` 能把 `corrupt patch`（exit=128）修成 exit=0，代价是放弃对 `@@` 头计数的校验。
