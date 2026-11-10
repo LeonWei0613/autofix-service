@@ -92,14 +92,19 @@ public class PatchFlow {
      * 执行补丁链路。模式三态: dry-run 走到审查为止(报告披露 gate 结果, 不碰远端);
      * full 走到 MR; off 时本方法不该被调到(shouldAttempt 已挡)。
      *
-     * @param diagnosis 本次 LLM 诊断(审查的对照基准; 显式传参而非线程状态,
-     *                  全局可变状态会把两条并发工单的基准串线)
+     * @param diagnosis    本次 LLM 诊断(审查的对照基准; 显式传参而非线程状态,
+     *                     全局可变状态会把两条并发工单的基准串线)
+     * @param lineVerified CodeContext.isLineVerified() 的原值——堆栈行号是否在选定 git
+     *                     引用的方法体内落定(**客观**信号)。透传给 WorktreeContext 后
+     *                     成为 ReviewPipeline 判 PASSED 的必要条件之一;
+     *                     不能在这里重算或猜, 拿不到就传 false(宁可误拦不可误放)
+     * @param pipelineDryRun 流水线试跑标记(与配置 dry-run 同效): push 是不可逆动作, 绕不开
      * @return outcome 供流水线 Result 与日报统计: PATCHED / MR_CREATED / MR_FALLBACK /
      *                 REVIEW_FAILED / REDLINE / INFRA_FAILED / ABORTED / SKIPPED
      */
     public PatchFlowResult run(String afNo, String service, Path repoPath,
                                String rawPatch, Optional<Pattern> pattern,
-                               LlmDiagnosis diagnosis, boolean pipelineDryRun) {
+                               LlmDiagnosis diagnosis, boolean lineVerified, boolean pipelineDryRun) {
         if (repoPath == null) {
             return done("SKIPPED", "仓库映射缺失(logstore " + service + " 无 repos 配置), 无法建 worktree");
         }
@@ -121,21 +126,23 @@ public class PatchFlow {
         PatchGenerator.GeneratedPatch patch = generated.get();
 
         // ③ worktree + 应用(修复动作全部发生在隔离 worktree, 方案决策 7)
+        // 路径带 afNo+runId 而不再按 service 派生: 同 service 的定时轮与手工回放
+        // 并发时各用各的目录, 不会互删(2026-11-09 事故, 详见 WorktreeManager 类注释)
         Path worktree;
         try {
-            worktree = worktrees.ensure(service, repoPath);
+            worktree = worktrees.ensure(service, afNo, repoPath);
         } catch (Exception ex) {
             return done("ABORTED", "worktree 建立失败: " + ex.getMessage());
         }
         String applyErr = applier.apply(worktree, patch.text());
         if (applyErr != null) {
-            worktrees.remove(service, repoPath);
+            worktrees.remove(worktree, repoPath);
             return done("ABORTED", "补丁应用失败: " + applyErr);
         }
 
         // ④ 多轮审查(gate 链 + 修订状态机)
         WorktreeContext ctx = new WorktreeContext(afNo, service, repoPath, worktree,
-                patch.text(), diagnosis);
+                patch.text(), diagnosis, lineVerified);
         ReviewPipeline.ReviewOutcome review = reviewPipeline.review(ctx,
                 props.getPatch().getMaxReviewRounds(), props.getPatch().getMinGreenRounds());
         appendReport(afNo, pipelineDryRun, renderSection(
@@ -143,7 +150,7 @@ public class PatchFlow {
                 review.reason() == null ? List.of() : List.of(review.reason()),
                 review.evidence()));
         if (!review.passed()) {
-            worktrees.remove(service, repoPath);
+            worktrees.remove(worktree, repoPath);
             // INFRA_FAILED 不记 REJECTED: pattern_case 统计的是"这类补丁被门禁拒了"的成熟度
             // 信号(V2.3 AUTO 档门槛直接用它), 而环境故障时补丁从未被判定过,
             // 记进去等于让工具链的锅永久拉低该 pattern 的可信度
@@ -157,14 +164,15 @@ public class PatchFlow {
         // 流水线试跑(pipelineDryRun)同样停在这: push 是不可逆动作, 绝不进试跑;
         // 试跑验证的是生成/应用/审查这段可逆链路
         if (props.getPatch().dryRun() || pipelineDryRun) {
-            worktrees.remove(service, repoPath);
+            worktrees.remove(worktree, repoPath);
             recordCase(pattern, afNo, patch, "STABLE", pipelineDryRun);
             return new PatchFlowResult("PATCHED", "SEMI", null, null,
                     review.rounds(), null, patch.radius() + "; 未建分支未提 MR(patch dry-run 或流水线试跑)");
         }
 
         // ⑥ full 模式: 双基准分支 + MR
-        String mergeWt = worktrees.worktreePath(service + "-merge", repoPath).toString();
+        // merge worktree 同样走唯一路径: 它也是真实 worktree, 按 service 名派生一样会互踩
+        String mergeWt = worktrees.newPath(service + "-merge", afNo, repoPath).toString();
         String title = pattern.map(Pattern::title).orElse(null);
         GitBranchOperator.PublishResult published = branches.publish(
                 afNo, service, repoPath, worktree, mergeWt, title);
@@ -189,7 +197,11 @@ public class PatchFlow {
         // full 模式保留 worktree(fix 分支提交在里面; 分支已推, worktree 留给人工复核补丁原文);
         // 失败路径则清理
         if ("ABORTED".equals(outcome)) {
-            worktrees.remove(service, repoPath);
+            worktrees.remove(worktree, repoPath);
+        } else {
+            // 有意保留的两个 worktree 报备一下, 否则残留巡检会把它们当孤儿目录报 WARN
+            worktrees.retain(worktree);
+            worktrees.retain(Path.of(mergeWt));
         }
         recordCase(pattern, afNo, patch, "STABLE", pipelineDryRun);
         String branchName = published.mergeBranch() != null

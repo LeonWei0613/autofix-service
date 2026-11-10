@@ -310,8 +310,10 @@ public class AutoFixProperties {
          * greenStreak 随时归零。T3 实测 -637 第 3 轮全绿、第 4 轮又红, 4 轮烧掉 1173s
          * 仍 REVIEW_FAILED——双轮全绿在随机裁判下是低概率出口, 不是稳定性证据。
          *
-         * 兜底改由三处承担: confidence 必须 high、full 模式 MR 由人工点合并、
-         * pattern_case 积累成熟度。配 <1 按 1 处理。
+         * 兜底改由四处承担: confidence 必须 high、lineVerified 必须为 true(代码版本校验,
+         * **客观**信号——confidence 是模型自评的, 2026-11-09 实测只换模型就能在证据
+         * 一字未变时把它从 medium 翻到 high, 单靠它守不住这道门; 详见 ReviewPipeline 类注释)、
+         * full 模式 MR 由人工点合并、pattern_case 积累成熟度。配 <1 按 1 处理。
          */
         private int minGreenRounds = 1;
         /**
@@ -327,7 +329,11 @@ public class AutoFixProperties {
         private int reviewDiffChars = 12000;
         /** 被治理工程 JDK 目录; 空=继承本进程 JAVA_HOME(autofix 与被治理工程同为 JDK21) */
         private String javaHome = "";
-        /** worktree 根目录; 空=各被治理仓库同级 .autofix-wt/{service} */
+        /**
+         * worktree 根目录; 空=各被治理仓库同级 .autofix-wt。
+         * 注意这里配的是**根**, 子目录名由 WorktreeManager 拼成
+         * {service}-{afNo}-{runId}(带随机 runId 做并发隔离), 不可配。
+         */
         private String worktreeRoot = "";
         /** 补丁提交的 git author(独立于开发机全局配置, MR 里一眼能认出是系统产出) */
         private String gitAuthorName = "autofix-bot";

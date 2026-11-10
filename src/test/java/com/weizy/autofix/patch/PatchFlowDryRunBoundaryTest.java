@@ -67,9 +67,9 @@ class PatchFlowDryRunBoundaryTest {
         when(grading.decide(any(), any())).thenReturn(new GradingDecider.Grade("SEMI", List.of()));
         when(generator.generate(any(), any())).thenReturn(Optional.of(
                 new PatchGenerator.GeneratedPatch(DIFF, List.of("Foo.java"), 1)));
-        when(worktrees.ensure(anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
+        when(worktrees.ensure(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
         // full 路径会取 merge worktree 路径并 toString(), 不 stub 就是 NPE 而不是真实失败
-        when(worktrees.worktreePath(anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc-merge"));
+        when(worktrees.newPath(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc-merge"));
         when(applier.apply(any(), anyString())).thenReturn(null);
         when(reviewPipeline.review(any(), anyInt(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
                 ReviewPipeline.ReviewStatus.PASSED, 2, List.of("compile✓"), DIFF, null));
@@ -88,7 +88,7 @@ class PatchFlowDryRunBoundaryTest {
     @Test
     void pipelineDryRunStopsBeforeRemoteEvenInFullMode() {
         PatchFlow.PatchFlowResult r = flow.run("AF-T", "svc", REPO, DIFF,
-                Optional.of(PATTERN), diagnosis(), true);
+                Optional.of(PATTERN), diagnosis(), true, true);
 
         assertEquals("PATCHED", r.outcome());
         assertNull(r.branchName(), "dry-run 不得有分支名");
@@ -97,8 +97,10 @@ class PatchFlowDryRunBoundaryTest {
         assertTrue(r.radius().contains("未建分支未提 MR"));
         // 远端与成熟度统计一个都不能碰: 分支/MR 是不可逆动作, pattern_case 会灌水成熟度
         verifyNoInteractions(branches, mrPublisher, cases, ledger);
-        // dry-run 必须清理 worktree(full 成功路径才保留)
-        verify(worktrees).remove("svc", REPO);
+        // dry-run 必须清理 worktree(full 成功路径才保留)。
+        // 断言的是 **ensure 返回的那个 Path**而不是 service 名: 按名反推路径去删
+        // 正是 2026-11-09 并发误删的手段, 这里把新语义钉住
+        verify(worktrees).remove(Path.of("/tmp/autofix-wt/svc"), REPO);
     }
 
     @Test
@@ -107,7 +109,7 @@ class PatchFlowDryRunBoundaryTest {
                 ReviewPipeline.ReviewStatus.REVIEW_FAILED, 3, List.of("compile✗"), DIFF, "编译失败"));
 
         PatchFlow.PatchFlowResult r = flow.run("AF-T", "svc", REPO, DIFF,
-                Optional.of(PATTERN), diagnosis(), true);
+                Optional.of(PATTERN), diagnosis(), true, true);
 
         assertEquals("REVIEW_FAILED", r.outcome());
         verifyNoInteractions(branches, mrPublisher, cases, ledger);
@@ -120,7 +122,7 @@ class PatchFlowDryRunBoundaryTest {
         props.getPatch().setMaxReviewRounds(4);
         props.getPatch().setMinGreenRounds(2);
 
-        flow.run("AF-T", "svc", REPO, DIFF, Optional.of(PATTERN), diagnosis(), true);
+        flow.run("AF-T", "svc", REPO, DIFF, Optional.of(PATTERN), diagnosis(), true, true);
 
         verify(reviewPipeline).review(any(), eq(4), eq(2));
     }
@@ -135,7 +137,7 @@ class PatchFlowDryRunBoundaryTest {
                 .thenReturn(new MrPublisher.MrResult("MR_CREATED", "http://mr/1"));
 
         PatchFlow.PatchFlowResult r = flow.run("AF-T", "svc", REPO, DIFF,
-                Optional.of(PATTERN), diagnosis(), false);
+                Optional.of(PATTERN), diagnosis(), true, false);
 
         assertEquals("MR_CREATED", r.outcome());
         assertEquals("merge/AF-T", r.branchName());
@@ -164,10 +166,10 @@ class PatchFlowDryRunBoundaryTest {
         when(generator.lastAbortReason()).thenReturn("patch 文本不含 unified diff 标记");
 
         PatchFlow.PatchFlowResult r = flow.run("AF-T", "svc", REPO, DIFF,
-                Optional.of(PATTERN), diagnosis(), true);
+                Optional.of(PATTERN), diagnosis(), true, true);
 
         assertEquals("ABORTED", r.outcome());
         verifyNoInteractions(branches, mrPublisher, cases, ledger);
-        verify(worktrees, never()).ensure(anyString(), any());
+        verify(worktrees, never()).ensure(anyString(), anyString(), any());
     }
 }

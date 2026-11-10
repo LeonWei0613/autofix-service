@@ -97,10 +97,16 @@ autofix:
   llm:
     base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
     api-key: ${AUTOFIX_LLM_KEY:}
-    model: qwen3.8-flash
+    model: qwen3.8-2.4t-a95b
+    # qwen3.8-2.4t-a95b 额度没了之后用deepseek-v4.1-flash 、kimi-k3.1-pro
     # 120 -> 300: patch 字段从"建议文本"改成 unified diff 后输出体量翻倍,
     # 实测 120s 会整条 request timed out(超时 = 诊断为空 = 补丁链路无从起跑, 比 ABORTED 更糟)
-    timeout-seconds: 300
+    # 300 -> 600(2026-11-09): 换 qwen3.8-2.4t-a95b 后单次诊断输出体量再翻倍
+    # (17442 tokens vs flash 的 7930)。实测两次耗时: 300973ms(flash, 正好撞 300 上限)、
+    # 379345ms(新模型)。仍用 300 会整条超时, 而超时会被误记成
+    # NOT_ELIGIBLE「LLM 未产出有效诊断」——基础设施故障伪装成能力问题(见遗留待办 3),
+    # 会把排查方向带向 prompt 与模型。本地验证临时用启动参数覆盖过, 现正式提默认值。
+    timeout-seconds: 600
     max-input-chars: 18000
 
   # ============ 钉钉推送 ============

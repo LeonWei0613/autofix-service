@@ -246,8 +246,10 @@ class ReviewPromptContractTest {
         d.setImpactScope("退款接口 /api/order/refund, 影响优惠券订单退款金额");
         d.setAntiRegression("排查同类隐患还有哪些潜在点位, 建议全仓库扫描 getCoupon 调用并补充单元测试");
         d.setConfidence("high");
+        // lineVerified 不参与 prompt 拼装(它只在 ReviewPipeline 的 PASSED 判定里用),
+        // 本文件只关心上下文里的四要素与 diff 如何进 prompt, 传 true 不影响任何断言
         return new WorktreeContext("AF-T3-637", "cloudonlineapi",
-                Path.of("/repo"), Path.of("/wt"), patchText, d);
+                Path.of("/repo"), Path.of("/wt"), patchText, d, true);
     }
 
     /** 带唯一行号的填充 diff: 便于断言"截断到哪一行", 而不是只看长度 */

@@ -446,9 +446,11 @@ public class AutoFixPipeline {
         String repoPath = ctx.getRepoPath() != null && !ctx.getRepoPath().isBlank()
                 ? ctx.getRepoPath() : props.getRepos().get(service);
         try {
+            // lineVerified 直接取上下文算好的客观值: 它是 PASSED 的必要条件之一,
+            // 不能默认 true(那等于拆掉客观闸), 也不能在这里重算(与诊断用的基线会不一致)
             PatchFlow.PatchFlowResult r = patchFlow.run(afNo, service,
                     repoPath == null ? null : Path.of(repoPath),
-                    diagnosis.get().getPatch(), pattern, diagnosis.get(), dryRun);
+                    diagnosis.get().getPatch(), pattern, diagnosis.get(), ctx.isLineVerified(), dryRun);
             // 试跑不写台账: 试跑 afNo 不在 fix_record 里, update 匹配 0 行虽无害但意图混乱
             if (!dryRun) {
                 ledger.updatePatchInfo(afNo, r.mode(), r.branchName(), r.mrUrl(), r.reviewRounds());

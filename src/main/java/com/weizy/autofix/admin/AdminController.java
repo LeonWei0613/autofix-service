@@ -26,7 +26,6 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -321,11 +320,13 @@ public class AdminController {
             return error("仓库映射缺失: " + r.service(), "提示", "在 application.yml autofix.repos 补映射");
         }
         Path repoPath = Path.of(repoPathStr);
-        Path worktree = worktrees.worktreePath(r.service(), repoPath);
-        if (!Files.isDirectory(worktree)) {
+        // worktree 路径带随机 runId(并发隔离), 拼不出来只能前缀反查; 见 WorktreeManager.findExisting
+        Optional<Path> found = worktrees.findExisting(r.service(), afNo, repoPath);
+        if (found.isEmpty()) {
             return error("worktree 不存在(仅 full 模式成功路径保留)", "提示",
                     "dry-run/失败路径已清理; 要继续修走 POST /admin/" + afNo + "/escalate?note=...");
         }
+        Path worktree = found.get();
         // fix 分支单提交: HEAD~1..HEAD 就是补丁全文(gate 靠它定位涉及文件与测试类)
         GitCommand.Out diff = GitCommand.run(worktree, 30, "diff", "HEAD~1", "HEAD");
         String patchText = diff.ok() ? diff.stdout() : null;
@@ -338,7 +339,10 @@ public class AdminController {
         LlmDiagnosis d = new LlmDiagnosis();
         d.setRootCause("(人工触发单轮重验, 原始诊断见报告)");
         d.setConfidence(r.confidence());
-        WorktreeContext ctx = new WorktreeContext(afNo, r.service(), repoPath, worktree, patchText, d);
+        // lineVerified 传 false: 台账不存这个字段, 而 verifyOnce 只跑单轮 gate、不做 PASSED 终判
+        // (判定权在看到 gate 结果的人), 所以拿不到真值也不影响本接口语义; 但绝不能猜 true——
+        // 猜 true 等于给一条没有行号证据的补丁发了客观闸的通行证
+        WorktreeContext ctx = new WorktreeContext(afNo, r.service(), repoPath, worktree, patchText, d, false);
         RoundResult result = reviewPipeline.verifyOnce(ctx);
         // 报告追加(可回放纪律): 重验结论必须留痕在工单报告里
         StringBuilder sb = new StringBuilder("\n## 人工重验(gate 单轮)\n\n- 结果: ")

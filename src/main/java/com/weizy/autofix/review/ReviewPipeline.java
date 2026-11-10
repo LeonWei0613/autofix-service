@@ -20,16 +20,27 @@ import java.util.Optional;
  *   同一句 finding 连续两轮 = 空转, 立即终止; "让 LLM 再看一遍"不是证据。
  * ② 轮数上限(默认 5)是成本护栏, 只兜底防失控, 不该成为常态出口。
  *
- * 通过条件(AND): 连续 minGreenRounds 轮全绿(默认 1) + 全 gate 绿 + 诊断 confidence = high。
+ * 通过条件(AND): 连续 minGreenRounds 轮全绿(默认 1) + 全 gate 绿
+ *               + 诊断 confidence = high + **代码版本校验通过**(ctx.lineVerified)。
  * confidence 不到 high 即使全绿也 REVIEW_FAILED——这是方案刻意的保守取向:
  * 半自动的价值在"省人工改码", 不在"强行出 MR"; 模型自己都没把握的修复转人工。
+ *
+ * 为什么 confidence 之外还要 lineVerified(2026-11-09 加): confidence 是模型**自评**的
+ * (DiagnosisPromptBuilder 的 prompt 原文「依据证据充分度自评」), 而 confidenceLabel()
+ * 只做字符串归一化, 全链路没有任何客观封顶。当天 AF-20261106-425 实测出三组反常组合:
+ * 陈旧基线(182e3797, 版本校验=false)+旧模型=medium; 同一份证据换新模型=high;
+ * 修好 remote 让基线变最新(35a80c36, 版本校验=true)+四 gate 全绿, 反而又回 medium。
+ * 也就是**证据严格变好、自报置信度变差**, 而只换模型就能在证据一字未变时翻转 PASSED。
+ * lineVerified 由 CodeContextProvider 对前 3 个业务帧逐帧核对行号算出, 不受模型影响,
+ * 用它给 PASSED 加一道客观闸: 堆栈行号都对不上的诊断, 模型再自信也不放行。
  *
  * minGreenRounds 为何默认 1 而不是 2(T3 5.4 的修正): 4 个 gate 里 compile/unit-test/
  * security-scan 都是确定性判定, 同一补丁重跑结果必然相同——"再跑一轮"对它们零信息增量;
  * 唯一随机的 diff-checklist 重跑只是再掷一次骰子, 而 LLM 每轮都能生成新 nitpick,
  * greenStreak 随时归零。T3 实测 -637 第 3 轮全绿、第 4 轮又红, 4 轮烧 1173s 仍失败。
- * "连续两轮全绿"度量的其实是裁判的方差, 不是补丁的稳定性。兜底改由三处承担:
- * confidence=high、full 模式 MR 由人工点合并、pattern_case 积累成熟度。
+ * "连续两轮全绿"度量的其实是裁判的方差, 不是补丁的稳定性。兜底改由四处承担:
+ * confidence=high、lineVerified(客观, 见上)、full 模式 MR 由人工点合并、
+ * pattern_case 积累成熟度。
  *
  * 修订路径: findings -> LLM 修订(完整 diff) -> worktree 重置 -> 重新 apply -> 下一轮。
  * 修订产物必须重新过 PatchGenerator 全套校验(git apply --check): 修订不豁免任何门禁。
@@ -87,8 +98,17 @@ public class ReviewPipeline {
             }
             if (r.allPassed()) {
                 greenStreak++;
-                // 连续 minGreen 轮全绿 + 置信度达标 = 通过(默认 1, 理由见类注释)
+                // 连续 minGreen 轮全绿 + 两道达标(主观 confidence + 客观 lineVerified) = 通过
+                // (minGreen 默认 1, 理由见类注释)
                 if (greenStreak >= minGreen) {
+                    if (!ctx.lineVerified()) {
+                        // 与"置信度不足"分开写: 两者转人工后的接手动作完全不同——
+                        // 版本校验没过要人去查基线/堆栈是不是错位(工具链与数据问题),
+                        // 置信度不足才是要人去改补丁。混成一句就又造一次归因错位。
+                        return outcome(ctx, ReviewStatus.REVIEW_FAILED, round, evidenceLog, currentPatch,
+                                "全 gate 绿但代码版本校验未通过(堆栈行号未在选定引用的方法体内落定), "
+                                        + "诊断可能建立在错位的基线上, 按保守规则转人工");
+                    }
                     if ("high".equals(ctx.diagnosis().confidenceLabel())) {
                         return outcome(ctx, ReviewStatus.PASSED, round, evidenceLog, currentPatch, null);
                     }
@@ -136,7 +156,10 @@ public class ReviewPipeline {
                         "修订补丁应用失败: " + applyErr);
             }
             currentPatch = stripped;
-            ctx = new WorktreeContext(ctx.afNo(), ctx.service(), ctx.repoPath(), ctx.worktree(), currentPatch, ctx.diagnosis());
+            // 只换 patchText, lineVerified 必须原样带过去: 它是本次诊断对代码版本的客观结论,
+            // 修订补丁不会让行号重新对齐; 漏传会退化成 false, 把 PASSED 永久堵死(静默失效)
+            ctx = new WorktreeContext(ctx.afNo(), ctx.service(), ctx.repoPath(), ctx.worktree(),
+                    currentPatch, ctx.diagnosis(), ctx.lineVerified());
             evidenceLog.add("  - 已应用第 " + round + " 轮修订补丁, 进入下一轮审查");
             prev = r;
         }

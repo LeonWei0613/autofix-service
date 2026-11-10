@@ -76,7 +76,7 @@ class PatchFlowOutcomeMappingTest {
         when(grading.decide(any(), any())).thenReturn(new GradingDecider.Grade("SEMI", List.of()));
         when(generator.generate(any(), any())).thenReturn(Optional.of(
                 new PatchGenerator.GeneratedPatch(DIFF, List.of("Foo.java"), 1)));
-        when(worktrees.ensure(anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
+        when(worktrees.ensure(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
         when(applier.apply(any(), anyString())).thenReturn(null);
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
                 branches, mrPublisher, ledger, cases, reportWriter);
@@ -96,7 +96,9 @@ class PatchFlowOutcomeMappingTest {
     }
 
     private PatchFlow.PatchFlowResult run() {
-        return flow.run("AF-T", "svc", REPO, DIFF, Optional.of(PATTERN), diagnosis(), false);
+        // lineVerified 传 true: 本文件考的是"审查未过时 outcome 怎么映射", 审查结果已被桩定,
+        // 客观闸的判定另在 ReviewPipelineTest 里钉
+        return flow.run("AF-T", "svc", REPO, DIFF, Optional.of(PATTERN), diagnosis(), true, false);
     }
 
     // ==================== ① 死三元修复: 三种未过状态各有各的 outcome ====================
@@ -178,8 +180,10 @@ class PatchFlowOutcomeMappingTest {
             assertNull(r.mrUrl(), s + " 不得有 MR");
         }
         verifyNoInteractions(branches, mrPublisher);
-        // worktree 必须清理: 审查没过就没有保留现场的价值, 留着会占盘并干扰下一次 ensure。
+        // worktree 必须清理: 审查没过就没有保留现场的价值, 留着只会占盘
+        // (已不再会"干扰下一次 ensure": 路径带 runId 后每次都是新目录)。
+        // 断言的是 ensure 返回的那个 Path 而不是 service 名。
         // 计数放在循环外: 三次 run 共应清理三次, 在循环里用默认 times(1) 第二轮就会假失败
-        verify(worktrees, times(unpassed.size())).remove("svc", REPO);
+        verify(worktrees, times(unpassed.size())).remove(Path.of("/tmp/autofix-wt/svc"), REPO);
     }
 }

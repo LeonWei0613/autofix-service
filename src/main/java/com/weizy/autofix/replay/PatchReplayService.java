@@ -134,9 +134,11 @@ public class PatchReplayService {
             // 仓库路径与流水线同口径: 上下文实测路径优先(CodeContextProvider 已验过存在), 缺失退配置映射
             String repoPath = ctx.getRepoPath() != null && !ctx.getRepoPath().isBlank()
                     ? ctx.getRepoPath() : props.getRepos().get(r.service());
-            // 第 7 个参数恒为 true: 回放的"强制 dry-run"就落在这一行, 不读配置、不看模式
+            // 第 8 个参数恒为 true: 回放的"强制 dry-run"就落在这一行, 不读配置、不看模式。
+            // 第 7 个是 ctx.isLineVerified()——回放走与流水线同一套 CodeContextProvider,
+            // 所以回放里 PASSED 的判据与真实流水线完全一致(这正是回放能当验证手段的前提)
             pr = patchFlow.run(afNo, r.service(), repoPath == null ? null : Path.of(repoPath),
-                    diagnosis.get().getPatch(), pattern, diagnosis.get(), true);
+                    diagnosis.get().getPatch(), pattern, diagnosis.get(), ctx.isLineVerified(), true);
             // 到此为止**不碰台账**: 不调 updatePatchInfo / markStatus, 不推卡片, 不记 pattern_case
         }
 

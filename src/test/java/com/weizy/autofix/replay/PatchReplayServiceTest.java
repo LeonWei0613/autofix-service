@@ -87,7 +87,7 @@ class PatchReplayServiceTest {
         when(llmClient.diagnose(any(), any(), any())).thenReturn(Optional.of(diagnosis()));
         // 只放行"有诊断且具备补丁资格": 其余组合按 Mockito 默认 false, 正好是真实语义
         when(patchFlow.shouldReplay(true, true)).thenReturn(true);
-        when(patchFlow.run(anyString(), anyString(), any(), any(), any(), any(), anyBoolean()))
+        when(patchFlow.run(anyString(), anyString(), any(), any(), any(), any(), anyBoolean(), anyBoolean()))
                 .thenReturn(new PatchFlow.PatchFlowResult("PATCHED", "SEMI", null, null, 2, null, "1 文件, +1 行"));
 
         // puller 用真身: parse() 是纯文本解析, 用 mock 就把"报告原文能否还原成事件"这条链路测空了
@@ -127,8 +127,14 @@ class PatchReplayServiceTest {
         assertEquals("PATCHED", r.outcome());
         assertTrue(r.patchAttempted());
         ArgumentCaptor<Boolean> dryRun = ArgumentCaptor.forClass(Boolean.class);
-        verify(patchFlow).run(eq(AF), eq(SVC), any(), eq(DIFF), any(), any(), dryRun.capture());
+        ArgumentCaptor<Boolean> lineVerified = ArgumentCaptor.forClass(Boolean.class);
+        verify(patchFlow).run(eq(AF), eq(SVC), any(), eq(DIFF), any(), any(),
+                lineVerified.capture(), dryRun.capture());
         assertTrue(dryRun.getValue(), "pipelineDryRun 必须恒为 true —— 这是'强制 dry-run'的唯一落点");
+        // 客观闸信号必须原值透传: setUp 里 CodeContext 造的 lineVerified(true)。
+        // 回放走的就是真实流水线同一套判据, 漏传会使回放里的 PASSED
+        // 比生产更严(永远 false), 拿回放结果当验收依据就会误判
+        assertTrue(lineVerified.getValue(), "ctx.isLineVerified() 必须原值传给 PatchFlow");
         // 台账只读: 除了按工单号查一次, 不该有任何写入(不写 patch 列/不改状态/不 bump 计数)
         verify(ledger).byAfNo(AF);
         verifyNoMoreInteractions(ledger);
@@ -173,7 +179,7 @@ class PatchReplayServiceTest {
         assertEquals("NOT_ELIGIBLE", r.outcome());
         assertFalse(r.patchAttempted());
         assertTrue(r.note().contains("诊断"));
-        verify(patchFlow, never()).run(any(), any(), any(), any(), any(), any(), anyBoolean());
+        verify(patchFlow, never()).run(any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
     }
 
     @Test
@@ -187,7 +193,7 @@ class PatchReplayServiceTest {
         assertTrue(r.error().contains("patch.mode=off"));
         // off 时连 LLM 都不该调(那是白花 token), 报告也不该落
         verify(llmClient, never()).diagnose(any(), any(), any());
-        verify(patchFlow, never()).run(any(), any(), any(), any(), any(), any(), anyBoolean());
+        verify(patchFlow, never()).run(any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
         verify(reportWriter, never()).write(anyString(), any(), any(), any(), anyString(), anyBoolean());
     }
 
@@ -201,14 +207,18 @@ class PatchReplayServiceTest {
         assertEquals("AF-NOPE", r.afNo());
         assertNotNull(r.error());
         verify(llmClient, never()).diagnose(any(), any(), any());
-        verify(patchFlow, never()).run(any(), any(), any(), any(), any(), any(), anyBoolean());
+        verify(patchFlow, never()).run(any(), any(), any(), any(), any(), any(), anyBoolean(), anyBoolean());
     }
 
     @Test
     void singleFlightRejectsConcurrentReplay() {
         stubLedger(record(null));
-        // 在补丁链路执行中发起第二条回放: 同一服务共享 worktree, 必须被单飞闸门挡下
-        when(patchFlow.run(anyString(), anyString(), any(), any(), any(), any(), anyBoolean()))
+        // 在补丁链路执行中发起第二条回放, 必须被单飞闸门挡下。
+        // 注意挡的理由已经变了(2026-11-09): 原本写的是"同一服务共享 worktree",
+        // 而 worktree 路径现在带 afNo+runId 已经不再共享——但闸门仍然必要:
+        // 两条并发回放会烧两份 LLM token、往同一份报告里交错追加章节。
+        // 另外它只管**回放 vs 回放**; 回放 vs 定时流水线的隔离靠 worktree 唯一路径。
+        when(patchFlow.run(anyString(), anyString(), any(), any(), any(), any(), anyBoolean(), anyBoolean()))
                 .thenAnswer(inv -> {
                     PatchReplayService.ReplayResult nested = service.replay("AF-NESTED");
                     assertEquals("BUSY", nested.outcome());

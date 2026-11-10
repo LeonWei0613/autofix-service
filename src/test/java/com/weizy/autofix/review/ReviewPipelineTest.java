@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
@@ -75,10 +76,19 @@ class ReviewPipelineTest {
     }
 
     private WorktreeContext ctx(String confidence) {
+        return ctx(confidence, true);
+    }
+
+    /**
+     * @param lineVerified 代码版本校验位(客观闸)。默认 true: 本文件绝大多数用例考的是
+     *                     confidence / minGreenRounds 这些旋钮, 不该被新加的客观闸挡掉;
+     *                     专测客观闸的用例显式传 false。
+     */
+    private WorktreeContext ctx(String confidence, boolean lineVerified) {
         LlmDiagnosis d = new LlmDiagnosis();
         d.setRootCause("test");
         d.setConfidence(confidence);
-        return new WorktreeContext("AF-T", "svc", Path.of("/repo"), Path.of("/wt"), DIFF, d);
+        return new WorktreeContext("AF-T", "svc", Path.of("/repo"), Path.of("/wt"), DIFF, d, lineVerified);
     }
 
     private ReviewPipeline pipeline(Gate... gates) {
@@ -156,6 +166,89 @@ class ReviewPipelineTest {
         assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
         assertTrue(out.reason().contains("置信度"));
         assertEquals(1, out.rounds());
+    }
+
+    // ==================== 客观闸: 代码版本校验(lineVerified) ====================
+
+    @Test
+    void greenAndHighButLineUnverifiedFails() {
+        // 2026-11-09 加这道闸的动因: confidence 是模型自评的(prompt 原文「依据证据充分度
+        // 自评」), confidenceLabel() 又只做字符串归一化, 全链路没有任何客观封顶。
+        // 当天实测: 同一份证据(陈旧基线 182e3797, 版本校验=false)只把模型从
+        // qwen3.8-flash 换成 qwen3.8-2.4t-a95b, 自报置信度就从 medium 变成 high。
+        // 全 gate 绿 + high 就 PASSED, 等于"换个模型就能放行一条建立在错位基线上的补丁"。
+        ScriptedGate g = new ScriptedGate("all").then(GateResult.pass(), GateResult.pass());
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high", false), 5, DEFAULT_MIN_GREEN);
+        assertFalse(out.passed());
+        assertEquals(ReviewPipeline.ReviewStatus.REVIEW_FAILED, out.status());
+        assertTrue(out.reason().contains("版本校验"), "理由必须点名版本校验: " + out.reason());
+    }
+
+    @Test
+    void lineUnverifiedReasonIsNotConfusedWithConfidenceReason() {
+        // 两种 REVIEW_FAILED 的接手动作完全不同: 版本校验没过要人去查基线/堆栈是不是错位
+        // (工具链与数据问题), 置信度不足才是要人去改补丁。混成一句就又造一次归因错位
+        // ——INFRA_FAILED 那一节的存在理由与此完全相同。
+        ScriptedGate g1 = new ScriptedGate("all").then(GateResult.pass());
+        String unverified = pipeline(g1).review(ctx("high", false), 5, DEFAULT_MIN_GREEN).reason();
+        ScriptedGate g2 = new ScriptedGate("all").then(GateResult.pass());
+        String lowConfidence = pipeline(g2).review(ctx("medium", true), 5, DEFAULT_MIN_GREEN).reason();
+
+        assertTrue(unverified.contains("版本校验"));
+        assertFalse(unverified.contains("置信度"), "版本校验的理由里不该提置信度: " + unverified);
+        assertTrue(lowConfidence.contains("置信度"));
+        assertFalse(lowConfidence.contains("版本校验"), "置信度的理由里不该提版本校验: " + lowConfidence);
+    }
+
+    @Test
+    void lineUnverifiedTerminatesWithoutBurningRevisionLlm() {
+        // 与 infra/redline 同一取向: 客观条件不满足时修订救不了(修订补丁不会让行号
+        // 重新对齐), 白烧一轮 LLM 还会把归因写成"LLM 无法修订"
+        ScriptedGate g = new ScriptedGate("all").then(GateResult.pass(), GateResult.pass());
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("high", false), 5, DEFAULT_MIN_GREEN);
+        assertEquals(1, out.rounds());
+        verifyNoInteractions(llmClient);
+    }
+
+    @Test
+    void lineVerifiedIsNecessaryButNotSufficient() {
+        // 反向对照: 客观闸过了但置信度不足, 仍然不放行——两道闸是 AND 不是 OR
+        ScriptedGate g = new ScriptedGate("all").then(GateResult.pass());
+        ReviewPipeline.ReviewOutcome out = pipeline(g).review(ctx("medium", true), 5, DEFAULT_MIN_GREEN);
+        assertFalse(out.passed());
+    }
+
+    @Test
+    void revisionRoundsCarryLineVerifiedForward() {
+        // 修订会重建 WorktreeContext; lineVerified 漏传会静默退化成 false,
+        // 于是"修订过一轮的补丁永远无法 PASSED"——这是最难查的一类 bug
+        // (不报错、不抛异常, 只是永远不过, 看日志还会以为是补丁真不行)。
+        // 用 minGreenRounds=2 强制走一次修订, 再断言最后一轮 gate 看到的还是 true。
+        stubHealthyRevision();
+        List<WorktreeContext> seen = new ArrayList<>();
+        Deque<GateResult> script = new ArrayDeque<>(List.of(
+                GateResult.pass(), GateResult.failOne("第2轮新挑出的毛病"),
+                GateResult.pass(), GateResult.pass()));
+        Gate recording = new Gate() {
+            @Override
+            public String name() {
+                return "recording";
+            }
+
+            @Override
+            public GateResult run(WorktreeContext c) {
+                seen.add(c);
+                return script.isEmpty() ? GateResult.pass() : script.poll();
+            }
+        };
+
+        ReviewPipeline.ReviewOutcome out = pipeline(recording).review(ctx("high"), 5, 2);
+
+        assertTrue(out.passed());
+        assertEquals(4, out.rounds());
+        assertEquals(4, seen.size(), "应该跑了四轮 gate");
+        assertTrue(seen.stream().allMatch(WorktreeContext::lineVerified),
+                "修订重建 ctx 后 lineVerified 必须原样带过去");
     }
 
     // ==================== 其余终止条件(与 minGreenRounds 无关) ====================
