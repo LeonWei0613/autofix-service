@@ -83,6 +83,21 @@
 | autofix-service | `PatchApplyWhitespaceToleranceTest`（新建） | 新增测试 | 9 例：真实 worktree 上的空白容错对照 + ⑤ 段归因三分 |
 | autofix-service | `DiagnosisPromptContractTest`（追加） | 新增测试 | 11 例（+3）：示例计数自洽 / 示例块尾是上下文行且 lead=trail=3 / 空行规则已写入 prompt |
 
+**B4 阶段（并发隔离 + 客观闸 + 超时上限，详见 4.9）追加的改动点**：
+
+| 服务 | 文件/类 | 改动类型 | 说明 |
+|------|---------|---------|------|
+| autofix-service | `patch/WorktreeManager` | 核心修复 | 路径 `{service}` → `{service}-{afNo}-{runId}`；`worktreePath()` → `newPath()` + `findExisting()`；`remove(service,repo)` → `remove(Path,repo)`；删掉 `ensure()` 开头的 `remove()`；per-repo 锁；`retain()`；残留巡检只 WARN 不自动删 |
+| autofix-service | `patch/WorktreeContext` | 加组件 | record 第 7 个组件 `boolean lineVerified`（客观信号进审查上下文的唯一通道） |
+| autofix-service | `review/ReviewPipeline` | 加通过条件 | `PASSED` 要求 `high` **且** `ctx.lineVerified()`；两种 `REVIEW_FAILED` 理由分开写；修订重建 ctx 时透传 `lineVerified` |
+| autofix-service | `patch/PatchFlow` | 改签名 | `run(...)` 加 `boolean lineVerified`（第 7 位）；4 处 `remove(service,repo)` 改传 `worktree` 路径；merge worktree 也走 `newPath` |
+| autofix-service | `pipeline/AutoFixPipeline`、`replay/PatchReplayService` | 传参 | 两个调用点都传 `ctx.isLineVerified()`（回放与流水线因此共用同一套判据） |
+| autofix-service | `admin/AdminController` | 改反查 | `worktreePath()` → `findExisting()`；`lineVerified` 传 `false`（台账不存该字段，且 `verifyOnce` 不做 PASSED 终判） |
+| autofix-service | `config/AutoFixProperties` | 改注释 | `worktreeRoot` 说明配的是**根**；`minGreenRounds` 的兜底从三处改成四处 |
+| autofix-service | `application.yml` | 改配置 | `llm.timeout-seconds` 300 → 600 |
+| autofix-service | `WorktreeManagerTest`（新建） | 新增测试 | 13 例：唯一路径 / 4 线程并发 `ensure` / 不删前一次的 worktree / `remove` 只认 Path / 元数据 prune / 反查 / 路径逃逸 / 无 master 引用硬失败 |
+| autofix-service | `ReviewPipelineTest`（追加） | 新增测试 | 26 例（+5）：`high` 但版本校验未过不放行 / 两种理由不混淆 / 不白烧修订 LLM / 客观闸必要不充分 / 修订轮透传 `lineVerified` |
+
 ### 3.2 接口设计
 
 无新增接口。`POST /admin/{afNo}/review` 响应体新增字段：
@@ -163,7 +178,7 @@ cloud 系占台账绝大多数样本，不能为了修多模块而弄坏它。
 
 ## 四、验证
 
-### 4.1 单元测试：144 → 170（B3）→ 182（B2）全绿
+### 4.1 单元测试：144 → 170（B3）→ 182（B2）→ 200（B4）全绿
 
 | 新增测试文件/用例组 | 例数 | 钉住什么 |
 |---|---|---|
@@ -401,11 +416,103 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
 
 风险敞口：当前 `patch.mode=dry-run`，且 full 模式下 MR 仍需人工点合并，所以**尚无实际危害**；
 但一旦切 full，一个更自信（或过度自信）的模型可以让「基线陈旧三个月、堆栈行号对不上」的补丁
-直接 PASSED 并提 MR。修法见遗留待办 10（未动）。
+直接 PASSED 并提 MR。修法见遗留待办 10（**B4 已落地**，验证结果见 4.9）。
 
 **与本文主题的关系**：这和编译门那个 bug 是同一个病——**判据建立在会被误读的信号上**。
 编译门是把「环境没有 pom」读成「补丁编译失败」；这里是把「模型说自己有把握」读成「证据充分」。
 第四态 `infra` 的动机（决策 1、决策 5）同样适用于此：判据失效时要显式说出来，而不是让它伪装成通过。
+
+### 4.9 B4：把 4.8 暴露的两道结构性缺口补上（2026-11-09，遗留待办 9/10 + 超时上限）
+
+4.8 只是取证，本节是修复与验证。三项改动均已得到用户授权。
+
+#### 改了什么
+
+| # | 改动 | 针对 |
+|---|---|---|
+| ① | worktree 路径 `{service}` → `{service}-{afNo}-{runId}`（8 位随机 hex） | 待办 9：并发互踩 |
+| ② | `remove(service, repoPath)` → `remove(Path worktree, repoPath)` | **结构性**杜绝删别人的目录：按名反推路径的 API 直接不存在了 |
+| ③ | 删掉 `ensure()` 开头那句 `remove(service, repoPath)` | 它就是 15:04:54 那次误删的凶手；唯一路径下不再需要「先清残留」 |
+| ④ | per-repo 锁，只包 `worktree add/remove/prune`（亚秒级） | 保护 `.git/worktrees` 元数据；**不包整条链路**，不同工单仍可并行 |
+| ⑤ | `already exists` 的错误文本补「疑似并发冲突或外部残留目录，非补丁问题」 | 待办 9 的归因缺失：原 note 完全看不出是并发 |
+| ⑥ | `PASSED` 判据加客观闸：`high` **且** `ctx.lineVerified()` | 待办 10，采用推荐的方案 ② |
+| ⑦ | 两种 `REVIEW_FAILED` 理由分开写（版本校验未通过 / 置信度不足） | 与第四态 `infra` 同思路：接手动作不同的失败不能共用一句话 |
+| ⑧ | `llm.timeout-seconds` 300 → 600 | 见下 |
+
+**刻意没做的事**：基于时间的 stale worktree 自动清扫。
+15:04:54 那次事故的直接凶手就是「自动清理」（`remove` 失败后 `deleteRecursively` 兜底强删）。
+再加一套按 mtime 判老的清扫，等于把同一类误删换个触发条件重犯——审查一轮可以跑很久
+（`AF-637` 历史上一轮烧过 1173s），任何固定阈值都可能砍掉活着的 worktree。
+残留只 WARN 列出 + 打印确切清理命令，由人决定。
+
+#### 超时 300→600 的实测依据（本轮 3 次 LLM 调用）
+
+| 调用 | 耗时 | 输出 tokens |
+|---|---|---|
+| AF-334 诊断 | 344476ms | 14960 |
+| AF-334 审查 | 58972ms | 2491 |
+| AF-425 诊断 | 373661ms | 17182 |
+
+两次诊断都在 300s 之上——**沿用旧值本轮 2/2 全部超时**，而超时会被记成
+`NOT_ELIGIBLE`「LLM 未产出有效诊断」（遗留待办 3），把人引向 prompt 与模型。
+
+#### 验证一：客观闸在同一张工单上给出了正确的前后对照
+
+`AF-20261109-334` 两次运行的差别只有基线（B1 把 remote 改成 SSH 前后）：
+
+| | 基线 | `lineVerified` | 四 gate | 自报置信度 | 旧判据 | 新判据 |
+|---|---|---|---|---|---|---|
+| 15:05 定时轮（并发污染那次） | `182e3797`（2026-07-28） | **false** | 全绿（跑在**已被删**的 worktree 上） | high | **PASSED** ← 误放行 | REVIEW_FAILED |
+| 18:54 干净回放 | `35a80c36`（2026-11-04） | **true** | 全绿（真实 worktree） | high | PASSED | **PASSED** |
+
+新判据拦下的恰好是那一次已知被污染的放行，放行的恰好是证据完整的那一次。
+
+**拦截面量化**（`~/.autofix/reports` 全量 241 份）：`堆栈行号已对上` 186 份 / `未对上` 31 份；
+判过 `PASSED` 的一共 **5** 份，其中行号未对上的只有 **1** 份——就是上表 15:05 那次。
+也就是说这道客观闸在既有样本上**没有误拦**，而它挡住的唯一一例正是已知不该放行的那例。
+
+#### 验证二：待办 9 在真实链路生效
+
+```
+worktree 就绪: /Users/weizy/IdeaProjects/.autofix-wt/chat-service-AF-20261109-334-f0a5af37 @ origin/master
+```
+
+收尾后 `.autofix-wt` 为空、`git worktree list` 只剩主仓库（元数据也 prune 干净）、
+全程无「非活跃残留」WARN。主仓库仍停在 `182e3797 [master]`——只读纪律未被破坏。
+并发隔离由 `WorktreeManagerTest.concurrentEnsureOnSameServiceAllGetTheirOwnWorktree` 用
+4 线程 + `CountDownLatch` 同时冲进 `ensure` 钉住：4 条各拿到自己的目录，且事后每个都仍是合法 worktree。
+
+#### 验证三：AF-425 出现新失败形态，并暴露出新的归因缺口
+
+19:17 那次回放 `outcome=ABORTED`、note「LLM 未产出 patch 字段」，但：
+
+- `confidence=high`、`lineVerified=true`、四要素齐全、JSON **解析成功**（未触发「LLM 输出无法解析」告警）；
+- 输出 17182 tokens，而报告里可见的诊断内容只有约 500 tokens；
+- 模型把修复写进了 `建议方案` 的**普通代码块**（`if (token == null || token.trim().isEmpty()) {...}`），
+  而不是 `patch` 字段里的 unified diff。
+
+对照 15:45 那次（同模型、同基线、同工单）：产出了结构完美的 patch
+（`@@ -38,8 +38,13 @@` / `@@ -56,6 +61,8 @@`，计数自洽、带模块前缀、尾随上下文齐全）、
+四 gate 全绿、自报 medium。
+
+**同一工单 + 同一模型 + 同一基线，patch 字段有/无在两次运行间翻转。**
+这是与「置信度方差」并列的第二种方差，而且更靠前——它决定补丁链路能不能起跑。
+
+必须如实说明：这一次**无法归因**。`LlmClient` 只在解析失败时截 200 字符落日志，
+解析成功时原始响应不留任何痕迹，所以无法区分三种可能：
+① 模型确实没给 `patch`；② 输出预算被 reasoning 吃光后 JSON 尾部被截（但解析又“成功”了）；
+③ 我们的解析把 `patch` 丢了。已列入遗留待办 11。
+
+#### 单测：182 → 200 全绿
+
+新增 `WorktreeManagerTest` 13 条（此前 `src/test` 下一个 `*Worktree*` 测试都没有）
++ `ReviewPipelineTest` 客观闸 5 条。其中两条值得单独说：
+
+- `ensureDoesNotRemoveThePreviousRunWorktree`：顺序两次 `ensure` 同一 service，第一次的目录与
+  里面已应用的补丁都必须还在——直接把 15:04:54 那次误删写成断言。
+- `revisionRoundsCarryLineVerifiedForward`：修订重建 `WorktreeContext` 时 `lineVerified` 漏传会
+  **静默退化成 false**，于是「修订过一轮的补丁永远无法 PASSED」——不报错、不抛异常，
+  看日志还会以为是补丁真不行。这是本次改动里最容易埋雷的一处，必须有测试钉住。
 
 ## 五、问题记录
 
@@ -444,6 +551,10 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
 - 根因：转写汉字时靠记忆拼码点，而 `绝`/`绍`、`抄`/`拄` 字形相近、码点相邻，错了看不出来
 - 解决：每次改完跑 `grep -rn "绍\|拄" src/` 全库扫描；编译错误读原行对比同类正确写法修正
 - 以后怎么避免：**写中文直接写汉字，不用 unicode 转义**；改完中文字符后必须过一道编译（编译器是唯一权威）
+- **复发（2026-11-09，第三次）**：写遗留待办 9 时又把「就绪」（U+7EEA）打成「就绲」（U+7EF2）、
+  「可以撤了」（U+6492）打成「可以撑了」（U+6491）。两处都是码点相邻 + 字形相近，与本条根因完全一致。
+  说明「不用 unicode 转义」这条纪律在长文档编辑时依然会被绕过——而且文档不像 Java 有编译器兜底，
+  错字只能靠 diff 逐字回读或机械扫描抓到。本次是**审 diff 时抓到**的（`-` 行与 `+` 行都看，不只扫 CJK 异常空格）。
 
 **问题 6：验证脚本自己有 bug，两次报出假阳性结论**
 - 现象：① 校验 prompt 示例缩进时用 `lstrip(' ')`，把 diff 的行首标记空格也剥了，误报 6 处「缩进错」；
@@ -478,8 +589,16 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
 
 ## 六、遗留待办
 
-1. **B1（补丁链路的实质阻塞之一；2026-11-09 后不再是「唯一」，另见第 10 条）：chat_service 用 HTTPS remote，`git fetch origin` 在非交互 shell 下必然失败**
-   已核实 `git remote -v` 为 `https://codeup.aliyun.com/.../chat_service.git`，
+1. **B1：已修（2026-11-09，remote 改 SSH）**
+   改法：`git remote set-url origin git@codeup.aliyun.com:6601239ef7d9d879aa573360/xiaoluyy_com/chat_service.git`
+   （已获授权。这是用户工作仓库的 git config，回滚就是把 url 换回下面那条 HTTPS）。
+   结果：`origin/master` 从 `182e3797`（2026-07-28）推进到 **`35a80c36`（2026-11-04）**，
+   此后两次回放的日志都是 `行号对上 2/2 帧, 版本校验=true`。
+   **验收口径**：不能拿「置信度上 high 了」当 B1 修好的证据（4.8 已证明不换基线只换模型也能上 high），
+   要看的就是上面那行 `版本校验=true`。
+   **仍待验证**：full 模式依赖的 push 与建 MR 链路本次没跑过（只验证了 fetch），`allowPush:false` 也未改，见第 7 条。
+
+   修前取证（保留）：已核实 `git remote -v` 为 `https://codeup.aliyun.com/.../chat_service.git`，
    而 cloudmanageapi / cloudonlineapi / order_service 用的是 SSH（`git@codeup.aliyun.com:...`）。
    后果：只能用陈旧的本地 `origin/master@182e3797`（**2026-07-28**，距今三个月），
    报告显示「⚠ 堆栈行号未对上」，诊断置信度受损。
@@ -507,6 +626,8 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
    正是本文为编译门修的同一类病（`GateResult` 第四态 `infra` 的动机），只是漏了 LLM 这一环。
    修法：`LlmClient` 区分「超时/网络故障」与「返回了但不可用」，前者走 INFRA 语义（可重跑），
    后者才是 NOT_ELIGIBLE。**未动**：超出「两个便宜改动」的授权范围。
+   **2026-11-09 补充**：`timeout-seconds` 已从 300 提到 600（见 4.9），撞上限的概率大幅下降——
+   但**归因逻辑本身没修**，真超时的时候照样会被记成 NOT_ELIGIBLE，本条依然成立。
 
 4. **`reviewFailed` 计数仍把 REDLINE 合并统计**（`AutoFixPipeline` 的 patch 汇总）
    `PatchFlow` 侧的 outcome 已区分，但日报口径仍合并。本次只新增了 `infraFailed`，
@@ -529,8 +650,9 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
    动机：prompt 里「计数必须相符」「上下各留 3 行」早就写了，模型仍然违反——**规则已在却不遵守，
    说明修辞强化的边际收益有限，需要机械兜底**。属新组件，超出既有授权，**未动**。
 
-7. **切 `patch.mode=full` 的前置条件未满足**
-   B1（HTTPS remote）会让 push 直接失败；`allowPush:false` 的风险也未排除。
+7. **切 `patch.mode=full` 的前置条件仍未满足（B1 修完只解掉了 fetch 这一半）**
+   B1 已把 remote 改成 SSH，但**只验证了 `fetch`**；full 模式要走的 `push` 与建 MR 的凭证链路都没跑过，
+   `allowPush:false` 的风险也未排除。第 10 条（客观闸）已落地，不再算 full 的前置。
    2026-11-05 已明确暂不切，本次不改变该决定。
 
 8. **`--recount` 可用作兜底，但本次未加**
@@ -538,18 +660,34 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
    第 7 次证明 prompt 侧修好后模型自己就能把计数写对，因此**暂不加**：
    加了会掩盖「模型计数错」这一信号，等于把可观测性换成通过率。若后续统计显示计数错仍是主要死因，再评估。
 
-9. **worktree 路径只按 service 名派生，并发跑同一服务必然互踩（2026-11-09 实测撞上）**
-   详见 4.8。`.autofix-wt/<service>` 不含 afNo 或运行序号，定时轮（30 分钟一次）与手工回放重叠时，
+9. **已修（2026-11-09，详见 4.9）：worktree 路径只按 service 名派生，并发跑同一服务必然互踩**
+   已落地的修法：路径改成 `.autofix-wt/<service>-<afNo>-<runId>`；
+   **`remove(String service, Path)` 这个「按名反推路径去删」的 API 直接删掉**，只留 `remove(Path worktree, Path repoPath)`
+   （结构性修法优于约定性修法：让误用的入口不存在）；`ensure()` 开头那句强删上一次目录的 `remove()` 一并去掉；
+   git 元数据命令加 per-repo 锁；`already exists` 的报错补「疑似并发冲突或外部残留目录, 非补丁问题」；
+   残留目录只 WARN 不自动删（**事故的凶手就是自动清理**）。
+   真实链路已验证：18:53 的回放日志出现 `worktree 就绪: …/chat-service-AF-20261109-334-f0a5af37`。
+   原「临时规避」（回放前先看有没有定时轮）**可以撤了**——现在两条线各用各的目录。
+
+   修前取证（保留）：详见 4.8。`.autofix-wt/<service>` 不含 afNo 或运行序号，定时轮（30 分钟一次）与手工回放重叠时，
    后到的一方直接 `fatal: already exists` → ABORTED。
    危害不止是这次失败：**若两条线时序再错开一点，A 建的 worktree 会被 B 的清理逻辑删掉**，
    那时得到的是「补丁明明能应用却报 apply 失败」的假失败，比直接 fatal 难查得多。
    而且这个 ABORTED 的 note 只说 worktree 建立失败，看不出是并发——**又一次归因缺失**。
    修法：路径带 afNo + 运行序号，或对同一 service 加互斥锁；失败归因里补「疑似并发冲突」的识别。
    临时规避：手工回放前先确认没有定时轮在跑（看日志最近一条 `scheduling-1` 的时间）。
-   **未动**：属新改动，超出本次授权。
 
-10. **（优先级不低于 B1）置信度是模型自报的，客观版本校验对它零约束——`PASSED` 门槛可被换模型翻转**
-   详见 4.8。同一份陈旧基线（`版本校验=false`、行号 1/2）下，flash 报 medium、`qwen3.8-2.4t-a95b` 报 high，
+10. **已修（2026-11-09，采用推荐的方案②，详见 4.9）：置信度是模型自报的，客观版本校验对它零约束**
+    已落地的修法：`WorktreeContext` 带上 `lineVerified`（`CodeContext.lineVerified` 此前就存在，
+    只是从未流到审查判据）；`ReviewPipeline` 的 PASSED 从「自报 high」改成「自报 high **且** `lineVerified`」；
+    两种 REVIEW_FAILED 理由分开写（版本校验没过 → 人去查基线/堆栈错位；置信度不足 → 人去改补丁），
+    混成一句就是再造一次归因错位；`AutoFixProperties.minGreenRounds` 的兜底论证同步从「三处」改成「四处」。
+    实测拦截面：241 份历史报告里行号未对上的 31 份，其中判过 PASSED 的只有 1 份，
+    正是 15:05 那次被并发污染的运行 → 客观闸在既有样本上**零误拦**。
+    **仍存在的缺口**：`lineVerified` 只证明堆栈行号能在选定引用的方法体内落定，
+    **不是**「诊断结论正确」的证明；方案①（给 confidence 封顶）没做，因为②已把护栏拿回代码手里。
+
+    修前取证（保留）：详见 4.8。同一份陈旧基线（`版本校验=false`、行号 1/2）下，flash 报 medium、`qwen3.8-2.4t-a95b` 报 high，
    而 `ReviewPipeline` 判 PASSED 只看 `"high".equals(confidenceLabel())`。
    这直接击穿了 `minGreenRounds=1` 的安全论证（`AutoFixProperties:313`、`ReviewPipeline:32` 都把
    confidence=high 列为三处兜底之一）。
@@ -560,7 +698,27 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
    修法二选一：① `版本校验=false` 时给 confidence 封顶（最高 medium）；
    ② PASSED 条件改成「自报 high **且** 版本校验通过」。
    推荐 ②：它把护栏从模型手里拿回代码手里，与第四态 `infra` 同思路（判据不能建立在会被误读的信号上）。
-   **未动**：改的是通过判据，必须先取得授权。
+
+11. **（新发现，2026-11-09）诊断解析成功时原始响应零留痕，「LLM 未产出 patch 字段」无法归因**
+    19:17 那次回放 `outcome=ABORTED`、note「LLM 未产出 patch 字段」，但 `confidence=high`、
+    `lineVerified=true`、四要素齐全、JSON **解析成功**（未触发 `LlmClient:91` 的「LLM 输出无法解析」告警）、
+    输出 17182 tokens 而报告里可见内容只有约 500 tokens。
+    `LlmClient` 只在**解析失败**时截 200 字符落日志，解析成功时不留任何痕迹，于是三种可能与本报告不可区分：
+    ① 模型确实没给 `patch`；② 输出预算被 reasoning 吃光、JSON 尾部被截但解析又“成功”了；③ 我们的解析把 `patch` 丢了。
+    这与本文修的编译门是同一类病——**失败发生时没留下能定罪的证据**。
+    修法：诊断成功时把原始响应按 afNo + 时间戳归档（`patch` 缺失/异常时留全量，平时留摘要，避免日志爆炸）；
+    `LlmClient` 顺带记 `finish_reason` 与 token 用量分解（区分 reasoning 与正文）。
+    **未动**：涉及新的存储与清理策略，超出本次授权。
+
+12. **（新发现，2026-11-09）`patch` 字段有/无在两次运行间翻转，且 `patchReady()` 不看 patch 是否真的存在**
+    同一工单（AF-425）+ 同一模型 + 同一基线：15:45 那次产出了结构完美的 patch
+    （计数自洽、带模块前缀、尾随上下文齐全），19:17 那次一个 `patch` 字段都没有。
+    这是与「置信度方差」并列的**第二种方差，而且更靠前**——它直接决定补丁链路能不能起跑。
+    更要紧的是 `patchReady()` 只校验 confidence，**不校验 patch 是否存在**，
+    于是「没 patch」的运行也算「具备补丁资格」，白建一次 worktree 上下文、白写一份报告，最后停在 ABORTED。
+    修法：`patchReady()` 补上「`patch` 字段非空且形状上是合法 unified diff」这一条，
+    不满足直接判 NOT_ELIGIBLE，note 写清「模型未产出 patch」而不是含糊的 ABORTED。
+    **未动**：与第 11 条同源（先能归因，再谈判定），建议两条一起做。
 
 ## 七、附：产物位置
 
@@ -574,3 +732,7 @@ note: worktree 建立失败: worktree 创建失败(origin/master): Preparing wor
 | 第 5~7 次回放 JSON | `target/replay-AF-425-hunkctx.json`、`target/replay-AF-425-blankctx.json`（LLM 超时）、`target/replay-AF-425-blankctx2.json`（成功那次） |
 | B2 阶段服务日志 | `logs/autofix-20261106-182000-hunk-context.log`、`-183200-blank-ctx.log`（含 LLM 超时 ERROR）、**`-184700-llm600s.log`**（超时覆盖到 600s 后成功） |
 | 换模型验证（2026-11-09，见 4.8） | 日志 `logs/autofix-20261109-newmodel.log`（新模型零超时）、JSON `target/replay-AF-425-newmodel.json`（并发 ABORTED）、快照 `~/.autofix/reports/replay/AF-20261106-425-20261109-150455.md`（**confidence=high 而版本校验仍 false 的那份证据**） |
+| B4 阶段干净窗口（2026-11-09，见 4.9） | 日志 `logs/autofix-20261109-cleanwindow.log`（启动参数把 `fixed-delay` 覆盖为 24h，避开定时轮） |
+| B4 回放 JSON | `target/replay-AF-334-clean.json`（**PATCHED**，四 gate 全绿 + `lineVerified=true`）、`target/replay-AF-425-dual.json`（ABORTED，无 patch 字段） |
+| B4 回放快照 | `~/.autofix/reports/replay/AF-20261109-334-20261109-185440.md`（PASSED 且行号已对上）、`AF-20261106-425-20261109-191754.md`（新失败形态：模型把修复写进了「建议方案」的普通代码块） |
+| 客观闸前后对照的两份报告 | `~/.autofix/reports/AF-20261109-334.md`（15:05 定时轮那份，`lineVerified=false` 却被旧规则判 PASSED）vs 上面 18:54 的干净回放（`lineVerified=true`，新规则同样 PASSED） |
