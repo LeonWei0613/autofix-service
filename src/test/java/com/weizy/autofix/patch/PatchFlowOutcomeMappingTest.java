@@ -186,4 +186,52 @@ class PatchFlowOutcomeMappingTest {
         // 计数放在循环外: 三次 run 共应清理三次, 在循环里用默认 times(1) 第二轮就会假失败
         verify(worktrees, times(unpassed.size())).remove(Path.of("/tmp/autofix-wt/svc"), REPO);
     }
+
+    // ==================== MR/commit 标题回退(2026-11-10 首次真实交付暴露) ====================
+    // 背景: title 原本只从 pattern 取, 而首次真实交付的 AF-20261109-335 是"模式命中: 无",
+    // 于是 MR 标题退化成 "fix: AF-20261109-335 (AF-20261109-335)"、commit 退化成
+    // "fix: 自动修复 (AF-20261109-335)"。半自动闭环里人是最后一道闸,
+    // 标题读不出改了什么 = 评审必须去翻报告, 这道闸的成本被白白抬高。
+
+    @Test
+    void titlePrefersDiagnosisSummary() {
+        LlmDiagnosis d = new LlmDiagnosis();
+        d.setSummary("病历PDF打印年龄空值致解析失败");
+        d.setRootCause("更长的根因描述, 有 summary 时不该用到它");
+        // summary 在 prompt 里被定义为"一句话结论(30 字内)", 天生适合当标题
+        assertEquals("病历PDF打印年龄空值致解析失败", PatchFlow.diagnosisTitle(d));
+    }
+
+    @Test
+    void titleFallsBackToFirstSentenceOfRootCause() {
+        LlmDiagnosis d = new LlmDiagnosis();
+        d.setRootCause("printPDFSheet 直接 parseInt 导致 NumberFormatException。后半句不该进标题");
+        assertEquals("printPDFSheet 直接 parseInt 导致 NumberFormatException",
+                PatchFlow.diagnosisTitle(d));
+    }
+
+    @Test
+    void titleTruncatesOverlongTextWithEllipsis() {
+        LlmDiagnosis d = new LlmDiagnosis();
+        d.setRootCause("长".repeat(80));
+        String t = PatchFlow.diagnosisTitle(d);
+        assertEquals(61, t.length(), "60 字符正文 + 1 个省略号");
+        assertTrue(t.endsWith("…"),
+                "必须让人一眼看出标题被截过; GitBranchOperator 的硬截会把词切一半且不标记");
+    }
+
+    @Test
+    void titleCollapsesNewlinesSoCommitSubjectStaysOneLine() {
+        // git 只取首行作 subject: 根因带换行时不压平, commit 标题就只剩半句
+        LlmDiagnosis d = new LlmDiagnosis();
+        d.setRootCause("第一行\n第二行\t制表位");
+        assertEquals("第一行 第二行 制表位", PatchFlow.diagnosisTitle(d));
+    }
+
+    @Test
+    void titleIsNullWhenDiagnosisHasNeitherField() {
+        assertNull(PatchFlow.diagnosisTitle(new LlmDiagnosis()));
+        assertNull(PatchFlow.diagnosisTitle(null));
+        // null 是合法返回值: GitBranchOperator 退回 "自动修复", MrPublisher 退回 "fix: {afNo}"
+    }
 }

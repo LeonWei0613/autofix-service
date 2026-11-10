@@ -53,7 +53,11 @@ public class MrPublisher {
                             "targetBranch", mr.getTargetBranch(),
                             "sourceProjectId", Long.parseLong(projectId),
                             "targetProjectId", Long.parseLong(projectId),
-                            "title", "fix: " + (title == null ? afNo : title) + " (" + afNo + ")",
+                            // title 为空时不能再拼一遍 afNo: 那会得到 "fix: AF-x (AF-x)"
+                            // 这种工单号重复、信息量为零的标题(首次真实交付就踩到了)
+                            "title", title == null || title.isBlank()
+                                    ? "fix: " + afNo
+                                    : "fix: " + title + " (" + afNo + ")",
                             "description", "AutoFix " + afNo + " 自动修复(半自动闭环: 人工合入后"
                                     + " POST /admin/" + afNo + "/merged 闭环台账)"));
             String url = mr.getApiUrl().replaceAll("/+$", "")

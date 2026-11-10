@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -102,5 +103,32 @@ class MrPublisherTest {
         props.getMr().setApiToken("");
         MrPublisher.MrResult r = publisher.create("AF-4", "cloudonlineapi", tmp, "merge/AF-4", "t");
         assertEquals("MR_FALLBACK", r.outcome());
+    }
+
+    @Test
+    void titleOmitsRedundantAfNoWhenTitleMissing() {
+        // 2026-11-10 首次真实交付踩到的: AF-20261109-335 无模式命中 → title=null,
+        // 旧实现拼出 "fix: AF-20261109-335 (AF-20261109-335)"——工单号重复、信息量为零
+        stub(200, "{\"detailUrl\":\"https://codeup.aliyun.com/x/change/9\"}");
+        publisher.create("AF-9", "cloudonlineapi", tmp, "merge/AF-9", null);
+        String body = lastBody.get();
+        assertTrue(body.contains("\"title\":\"fix: AF-9\""), body);
+        assertFalse(body.contains("AF-9 (AF-9)"), "工单号不得重复出现: " + body);
+    }
+
+    @Test
+    void titleCarriesSummaryWhenPresent() {
+        stub(200, "{\"detailUrl\":\"https://codeup.aliyun.com/x/change/10\"}");
+        publisher.create("AF-10", "cloudonlineapi", tmp, "merge/AF-10", "病历PDF打印年龄空值致解析失败");
+        assertTrue(lastBody.get().contains("\"title\":\"fix: 病历PDF打印年龄空值致解析失败 (AF-10)\""),
+                lastBody.get());
+    }
+
+    @Test
+    void blankTitleTreatedSameAsMissing() {
+        // isBlank 而不只是 null: 模式表里的空字符串 title 同样会拼出重复的工单号
+        stub(200, "{\"detailUrl\":\"https://codeup.aliyun.com/x/change/11\"}");
+        publisher.create("AF-11", "cloudonlineapi", tmp, "merge/AF-11", "   ");
+        assertTrue(lastBody.get().contains("\"title\":\"fix: AF-11\""), lastBody.get());
     }
 }

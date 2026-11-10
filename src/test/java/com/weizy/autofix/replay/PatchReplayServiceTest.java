@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
@@ -45,6 +46,10 @@ import static org.mockito.Mockito.when;
  *
  * pattern_case 与远端的边界钉在 {@code PatchFlowDryRunBoundaryTest}(那才是它们的执行点),
  * 这里钉的是回放通道自己的三件事: pipelineDryRun 恒为 true、台账只读、报告落在独立目录。
+ *
+ * 文件后半部的 DELIVER 组钉的是**人工触发交付**通道: 它与回放在四个点上必须相反
+ * (pipelineDryRun=false、写台账、过白名单、快照分目录), 写反了要么永远走不到 push,
+ * 要么就把一次内部验证变成了未经确认的生产动作。
  */
 class PatchReplayServiceTest {
 
@@ -298,6 +303,106 @@ class PatchReplayServiceTest {
         assertNull(PatchReplayService.extractEvidence(null));
         assertNull(PatchReplayService.extractEvidence("# 报告\n没有证据块\n"));
         assertNull(PatchReplayService.extractEvidence("## 错误证据\n\n```\n未闭合\n"));
+    }
+
+    // ==================== DELIVER 通道(人工触发真实交付) ====================
+
+    @Test
+    void deliverPassesDryRunFalseAndWritesLedger() {
+        stubLedger(record(null));
+        when(patchFlow.shouldAttempt(SVC, true, true)).thenReturn(true);
+        when(patchFlow.run(anyString(), anyString(), any(), any(), any(), any(), anyBoolean(), anyBoolean()))
+                .thenReturn(new PatchFlow.PatchFlowResult("MR_CREATED", "SEMI",
+                        "merge/" + AF, "https://codeup.example/mr/1", 1, null, "1 文件, +1 行"));
+
+        PatchReplayService.ReplayResult r = service.deliver(AF);
+
+        assertEquals("MR_CREATED", r.outcome());
+        assertEquals("merge/" + AF, r.branchName());
+        assertEquals("https://codeup.example/mr/1", r.mrUrl());
+        ArgumentCaptor<Boolean> dryRun = ArgumentCaptor.forClass(Boolean.class);
+        verify(patchFlow).run(eq(AF), eq(SVC), any(), eq(DIFF), any(), any(),
+                eq(true), dryRun.capture());
+        assertFalse(dryRun.getValue(),
+                "DELIVER 必须传 pipelineDryRun=false —— 否则永远走不到建分支/push/提 MR");
+        // 真实交付要回写台账(与 AutoFixPipeline 的 !dryRun 才写同口径);
+        // 分支名与 MR 链接不落台账, 事后就无法回答"这条问题交付到哪了"
+        verify(ledger).updatePatchInfo(AF, "SEMI", "merge/" + AF, "https://codeup.example/mr/1", 1);
+    }
+
+    @Test
+    void deliverRespectsIncludeServicesWhitelist() {
+        stubLedger(record(null));
+        props.getPatch().setIncludeServices(List.of("other-service"));
+        // shouldAttempt 内部会查白名单, 不在则 false; 这里直接钉"返回 false 时的行为"
+        when(patchFlow.shouldAttempt(eq(SVC), anyBoolean(), anyBoolean())).thenReturn(false);
+
+        PatchReplayService.ReplayResult r = service.deliver(AF);
+
+        assertEquals("NOT_ELIGIBLE", r.outcome());
+        assertTrue(r.note().contains("include-services"),
+                "必须说清是白名单挡的, 否则会被误读成'补丁质量不行'而去改 prompt");
+        verify(patchFlow, never()).run(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), anyBoolean());
+        verify(ledger, never()).updatePatchInfo(anyString(), any(), any(), any(), anyInt());
+    }
+
+    @Test
+    void deliverAlsoRefusedWhenPatchModeOff() {
+        props.getPatch().setMode("off");
+        stubLedger(record(null));
+        when(patchFlow.shouldAttempt(anyString(), anyBoolean(), anyBoolean())).thenReturn(true);
+
+        PatchReplayService.ReplayResult r = service.deliver(AF);
+
+        assertEquals("REFUSED", r.outcome());
+        assertTrue(r.error().contains("patch.mode=off"));
+        // off 是一票否决: 连 LLM 诊断都不该跑(白烧额度), 更不该碰远端
+        verify(patchFlow, never()).run(anyString(), anyString(), any(), any(), any(), any(),
+                anyBoolean(), anyBoolean());
+    }
+
+    @Test
+    void deliverWritesRealReportDirAndBacksUpThePreviousOne() throws Exception {
+        // 原工单报告同时是 REPLAY 的证据来源(hydrate 从它的错误证据块重建现场),
+        // 而交付走的是与流水线同一个报告路径 → 会覆盖它。不备份就等于永久销毁历史证据
+        Path realDir = workdir.resolve("reports");
+        Files.createDirectories(realDir);
+        Path original = realDir.resolve(AF + ".md");
+        Files.writeString(original, "# 原始报告(证据来源)\n");
+        stubLedger(record(original.toString()));
+        when(patchFlow.shouldAttempt(SVC, true, true)).thenReturn(true);
+        when(reportWriter.write(anyString(), any(), any(), any(), anyString(), anyBoolean()))
+                .thenReturn(original);
+
+        PatchReplayService.ReplayResult r = service.deliver(AF);
+
+        assertEquals("PATCHED", r.outcome());
+        // 底稿落在真实报告目录(dryRun=false), 必须与 PatchFlow 追加小节用的标志一致,
+        // 否则底稿与证据链会分到两个文件里, 而 appendSection 对不存在的文件只 WARN 不写
+        verify(reportWriter).write(eq(AF), any(), any(), any(), anyString(), eq(false));
+        verify(reportWriter, times(2)).appendSection(eq(AF), eq(false), anyString());
+        assertTrue(r.snapshotPath().contains("reports/deliver"), "交付快照必须与回放快照分目录");
+        List<Path> backups;
+        try (var s = Files.list(realDir.resolve("backup"))) {
+            backups = s.filter(p -> p.getFileName().toString().startsWith(AF)).toList();
+        }
+        assertEquals(1, backups.size(), "覆盖前必须留一份备份");
+        assertTrue(Files.readString(backups.get(0)).contains("原始报告(证据来源)"),
+                "备份内容必须是覆盖前的原文, 否则备份没有意义");
+    }
+
+    @Test
+    void replayStillNeverWritesLedgerAfterDeliverWasAdded() {
+        // 回归: 加了 DELIVER 通道之后, REPLAY 的"台账只读"边界不能被顺手破坏。
+        // 故意把 shouldAttempt 也放行, 证明回放走的是 shouldReplay 那条路、与白名单无关
+        stubLedger(record(null));
+        when(patchFlow.shouldAttempt(anyString(), anyBoolean(), anyBoolean())).thenReturn(true);
+
+        service.replay(AF);
+
+        verify(ledger).byAfNo(AF);
+        verifyNoMoreInteractions(ledger);
     }
 
     /** 与 ReportWriter.buildReport 同构的最小样本(错误证据块 + 后续小节) */

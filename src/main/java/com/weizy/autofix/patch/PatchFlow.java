@@ -173,7 +173,9 @@ public class PatchFlow {
         // ⑥ full 模式: 双基准分支 + MR
         // merge worktree 同样走唯一路径: 它也是真实 worktree, 按 service 名派生一样会互踩
         String mergeWt = worktrees.newPath(service + "-merge", afNo, repoPath).toString();
-        String title = pattern.map(Pattern::title).orElse(null);
+        // 标题优先取模式标题, 缺失时退到诊断的一句话结论(见 diagnosisTitle)。
+        // 不能只依赖模式: 模式命中是少数情况, 首次真实交付的 AF-20261109-335 就是"模式命中: 无"
+        String title = pattern.map(Pattern::title).orElseGet(() -> diagnosisTitle(diagnosis));
         GitBranchOperator.PublishResult published = branches.publish(
                 afNo, service, repoPath, worktree, mergeWt, title);
         String mrUrl = null;
@@ -240,6 +242,42 @@ public class PatchFlow {
 
     private void appendReport(String afNo, boolean dryRun, String markdown) {
         reportWriter.appendSection(afNo, dryRun, markdown);
+    }
+
+    /**
+     * MR / commit 标题的回退来源: 模式标题缺失时用诊断的一句话结论。
+     *
+     * 为什么必须有回退: 原来 title 只从 pattern 取, 而**模式命中是少数情况**。
+     * 首次真实交付的 AF-20261109-335 就是"模式命中: 无", 于是 MR 标题退化成
+     * `fix: AF-20261109-335 (AF-20261109-335)`(工单号出现两次)、commit 退化成
+     * `fix: 自动修复 (AF-20261109-335)`——人工评审从标题上看不出这条改了什么,
+     * 只能去翻报告。而半自动闭环里**人是最后一道闸**, 标题不可读等于给这道闸加成本。
+     *
+     * 取值口径与 CardBuilder 一致: summary 优先(prompt 里定义为"一句话结论, 30 字内"),
+     * 缺失才退 rootCause(可能是长句, 所以还要截)。
+     */
+    static String diagnosisTitle(LlmDiagnosis d) {
+        if (d == null) {
+            return null;
+        }
+        String s = d.getSummary() != null && !d.getSummary().isBlank() ? d.getSummary() : d.getRootCause();
+        if (s == null || s.isBlank()) {
+            return null;
+        }
+        // 压成单行: 根因里带换行会让 commit subject 变成多行, git 只取首行作为标题
+        s = s.strip().replaceAll("\\s+", " ");
+        // 退到 rootCause 时可能是好几个句子, 只取首句; 不切逗号——
+        // 中文根因常把类名与逗号写在一起, 切逗号容易把信息切没
+        for (String sep : new String[]{"。", "；", ";"}) {
+            int i = s.indexOf(sep);
+            if (i > 0) {
+                s = s.substring(0, i);
+                break;
+            }
+        }
+        // GitBranchOperator 还会再截到 60 字符(且不加省略号, 会把词切一半),
+        // 这里先自己截并加省略号, 让人一眼看出"标题被截过"而不是"话说完了"
+        return s.length() > 60 ? s.substring(0, 60) + "…" : s;
     }
 
     /** 报告小节渲染: 判定原因与证据链都进报告(方案验收: 全流程报告可回放) */

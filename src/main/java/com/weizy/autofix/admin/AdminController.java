@@ -415,6 +415,69 @@ public class AdminController {
     }
 
     /**
+     * 人工触发一条存量工单走**真实**补丁链路。与 patch-replay 的唯一区别: 不强制 dry-run。
+     *
+     * 为什么需要它: 建分支/push/提 MR 这一段**结构上无法用回放验证**(回放把 pipelineDryRun
+     * 硬编码成 true), 而自然触发又要等一条新的合格工单自己冒出来。两者叠加的后果是
+     * "第一次真实 push" 变成不可控的偶发事件, 而它偏偏是整条链路里唯一不可逆的一步。
+     * 本端点把它变成一次可挑工单、可挑时机的受控执行。
+     *
+     * 安全边界(详见 PatchReplayService 类注释的 DELIVER 段):
+     * - **是否真碰远端仍由 patch.mode 决定**; mode=dry-run 时本端点同样停在审查之后,
+     *   配置始终是唯一权威, 本端点不绕过它;
+     * - 准入必须过 include-services 白名单(回放通道才刻意跳过);
+     * - 会写台账 patch 列、会记 pattern_case——因为它就是一次真实交付, 不是验证;
+     * - 不推卡片(卡片是"发现新问题"的语义, 人工触发不该刷屏);
+     * - 覆盖 reports/{afNo}.md 前会先备份到 reports/backup/(那份文件同时是回放的证据来源)。
+     *
+     * @param confirm 必须原样回传 afNo。误触的代价是一个真实分支 + 一个真实 MR,
+     *                所以要求把工单号再打一遍, 而不是一个 ?force=true 就能过
+     */
+    @PostMapping("/{afNo}/patch-deliver")
+    public Map<String, Object> patchDeliver(@PathVariable String afNo,
+                                           @RequestParam(name = "confirm", required = false) String confirm) {
+        if (confirm == null || !confirm.equals(afNo)) {
+            return error("缺少确认参数: 本端点在 patch.mode=full 下会真的建分支、推远端、提 MR",
+                    "用法", "POST /admin/" + afNo + "/patch-deliver?confirm=" + afNo);
+        }
+        String mode = props.getPatch().getMode();
+        PatchReplayService.ReplayResult r = replayService.deliver(afNo);
+        log.info("工单 {} 人工触发交付(mode={}): {} ({})", afNo, mode, r.outcome(), r.hydration());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("afNo", r.afNo());
+        out.put("service", r.service());
+        out.put("patchMode", mode);
+        out.put("outcome", r.outcome());
+        out.put("attempted", r.patchAttempted());
+        if (r.error() != null) {
+            out.put("error", r.error());
+        }
+        if (r.note() != null) {
+            out.put("note", r.note());
+        }
+        if (r.radius() != null) {
+            out.put("radius", r.radius());
+            out.put("reviewRounds", r.reviewRounds());
+        }
+        if (r.branchName() != null) {
+            out.put("branchName", r.branchName());
+        }
+        if (r.mrUrl() != null) {
+            out.put("mrUrl", r.mrUrl());
+        }
+        out.put("confidence", r.confidence());
+        out.put("hydration", r.hydration());
+        out.put("reportPath", r.reportPath());
+        out.put("snapshotPath", r.snapshotPath());
+        out.put("elapsedMs", r.elapsedMs());
+        out.put("boundary", props.getPatch().full()
+                ? "真实交付: 未推卡片; 已写台账 patch 列(pattern_case 仅在有模式命中时记录);"
+                        + " 合并动作需人工在平台执行, 完成后 POST /admin/" + afNo + "/merged 闭环台账"
+                : "patch.mode=" + mode + ", 仍停在审查之后: 未建分支未提 MR(要真交付先把 mode 配成 full)");
+        return out;
+    }
+
+    /**
      * 标记 MR 已人工合入(V2.2 闭环终点): 台账记 merged_by + 工单标 RESOLVED。
      * 合入人必须可追溯——回滚追责与 V2.3 免审准入的人工合入率统计都要用。
      */
