@@ -166,8 +166,42 @@ autofix:
     # 经过该入口的所有异常都吞掉(包括新代码里的真 bug)。写规则时尽量用完整类名。
     #
     # reason 建议每条都写: 半年后没人记得为什么加, 就无法判断这条规则还该不该留着。
-    rules: []
-    # 示例(历史功能不可动):
+    #
+    # 为什么把规则写在这里、而不是只用 POST /admin/exemptions: 接口加的规则只落在
+    # ~/.autofix/ledger.db —— 仓库外、不受版本控制。**丢库或换机器就会静默失效**,
+    # 表现是"支付类卡片又开始推了"且没有任何报错。团队级策略必须进版本库、可 review。
+    # 加载走 INSERT OR IGNORE 撞 UNIQUE(scope,pattern), 因此与库里已存在的 MANUAL 行不会重复;
+    # 代价是改了这里的 reason 不会同步到已存在的行(以库为准)。
+    rules:
+      # ---- 支付/退款链路一律不参与自动修复(2026-11-10 用户确认: 支付太敏感, 属他人功能) ----
+      # 简名通配一条覆盖整个易宝子系统: YeePayDubboServiceImpl / YeePayCoreServiceImpl /
+      # YeePayQueryServiceImpl / YeePayRefundExecutor / YeePayOrderQueryTask /
+      # YeePayRefundQueryTask / common.yeepay.*(ApiGateway、ClientFactory、CredentialsProvider、
+      # EnvelopeDecryptor、HmacSecretHolder、JFinalForwarder)。这里**宁可宽也不要漏**:
+      # 新增易宝类时不必记得回来补规则。宽规则的安全性已前置核实——云四服务
+      # (cloudonlineapi/cloudmanageapi/cloudframeworkapi/cloudreportapi)里 YeePay* 类为 0 个,
+      # 所以不可能误吞本团队自己的 bug。
+      # 实证: 离线用生产代码 StackFrames+Wildcards 跑 15 项断言全过(AF-20261029-895 报告里
+      # 4 条真实帧命中 + 5 条负向对照不命中 + Pingpp 旧规则回归仍命中);
+      # 线上 2026-11-10 15:07 那轮 exemptByRule 里 YeePay*#*=1、pushed=0。
+      - scope: LOCATION
+        pattern: "YeePay*#*"
+        reason: "易宝(YeePay)支付/退款全链路不参与自动修复: 支付太敏感且属他人功能(2026-11-10 用户确认)。实证漏网案例 AF-20261029-895(325次, 诊断 high、补丁资格具备)与 AF-20261102-709(1486次), 均为 YeePayDubboServiceImpl.notifyTransfer 到 YeePayCoreServiceImpl.advanceRefundSuccess 退款通知定位不到退款明细。"
+      # 这条刻意用**全限定包名**而不是 `Refund*#*` 简名: LOCATION 按简名匹配会**跨服务命中**,
+      # 而"退款"语义在云四服务里可能是本团队自己的功能, 简名通配会连我们的退款 bug 一起吞掉。
+      # 按包名限定后只作用于 order-service 的退款路由(RefundChannel / RefundChannelResolver /
+      # OrderSourceTypeResolver)。YeePayRefundExecutor 已被上一条覆盖, 这条是给将来新增的
+      # 非易宝渠道类兜底。负向对照已验证: 构造的 RefundApplyBizServiceImpl#apply 不被本条命中。
+      - scope: LOCATION
+        pattern: "com.xiaoluyy.order.core.service.refund.*#*"
+        reason: "order-service 退款路由包不参与自动修复: 属支付退款链路, 太敏感(2026-11-10 用户确认)。刻意用全包名而非 Refund* 简名, 避免跨服务误吞本团队自己的退款逻辑。"
+      # ---- 其余 5 条支付类规则仍在 SQLite(source=MANUAL), 本次未迁移 ----
+      # id=1 已经全额退款 / id=2 Ping++退款发起失败 / id=3 Kong Error / id=4 refundAll failed /
+      # id=5 com.xiaoluyy.order.core.service.impl.PingppCoreServiceImpl#*。
+      # 只迁新增这两条的理由: 它们此前**只**存在于未版本化的 ledger.db, 丢库即静默失效,
+      # 风险最高; 而已有 5 条迁移需逐条核对 reason 与命中历史(以库为准、不会被 yml 覆盖),
+      # 收益低于风险, 留待单独一次整理。
+    # 示例(其它 scope 的写法模板):
     # rules:
     #   - scope: LOCATION
     #     pattern: "com.xiaoluyy.presc.service.impl.OldPrescServiceImpl#createPresc"
