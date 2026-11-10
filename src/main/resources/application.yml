@@ -20,17 +20,26 @@ autofix:
     # 实测近 24h 真实 ERROR: order-service 6153 / passport-service 约30 / cloudonlineapi 1 / data-service 0。
     # appserver(4451/24h)按决策不进第一期: 历史遗留问题多, 等模式跑通后再扩。
     #
-    # 2026-11-06 扩容第一步: 加 chat-service(近 7 天 3479 行 ERROR)。背景是信号源与补丁白名单
-    # 错位——近 22h 唯一有活水的是 order-service(支付链路, 既不在 include-services 内、
-    # 进来也必撞敏感包底线), 而 cloud 四服务零新错误, 连续 31 轮调度零 LLM 调用。
-    # 本 project 共 60 个 logstore 只接了 7 个, 候选按"量大+格式兼容+敏感包风险低"排序:
+    # 2026-11-06 曾扩容接入 chat-service(近 7 天 3479 行 ERROR), **2026-11-10 移除**:
+    # 该服务不归属本团队(用户确认), 继续拉取只会产出我们无法处置的卡片噪声——
+    # 移除前它台账里有 10 条 OPEN(92 次命中), 且当天还在立新单推卡片(AF-20261110-479/480/482)。
+    # 试点本身是成功的, 目的已达成: 当时云四服务的补丁大多撞 patient 硬编码红线
+    # (AF-20261106-427 诊断 high、补丁资格具备, 仍被 WeChatPatientRecordBizServiceImpl 拦死),
+    # 需要一条能过红线的样本来验证补丁链路本身跑不跑得通; chat-service 的
+    # AF-20261109-334(OPPO 推送 token 未校验)四 gate 全绿 + 客观版本闸通过 + 置信度 high,
+    # PASSED 1 轮 —— 链路可用性已被证明, 不再需要这个信号源。
+    # 下面这份扩容方法论与候选排序**保留**: 将来若要再接新服务, 不必重新统计一遍。
+    # 当时的背景是信号源与补丁白名单错位——近 22h 唯一有活水的是 order-service(支付链路,
+    # 既不在 include-services 内、进来也必撞敏感包底线), 而 cloud 四服务零新错误,
+    # 连续 31 轮调度零 LLM 调用。本 project 共 60 个 logstore 只接了 7 个,
+    # 候选按"量大+格式兼容+敏感包风险低"排序:
     # doctor-service 15873 / wechat-service 14816 / openapi 10352 / appserver 7204 / chat-service 3479。
-    # 先接量最小的 chat-service 试水(而非直接上 doctor-service): 首轮指纹质量、敏感包命中率、
+    # 先接量最小的试水(而非直接上 doctor-service): 首轮指纹质量、敏感包命中率、
     # 机器 IP 是否落在 env.ip-filters 网段内都是未知数, 拿小流量验证比拿 4.6 倍流量赌一把便宜。
     # dev/test 环境(testb-xiaolu-logback)已核查否决: 6 个 logstore 里 4 个是新格式无文件行号
     # (parse() 直接返回 null), 能解析的 86% 是 Thrift RPC 连接失败(下游未部署, 改代码修不了),
     # 全量 7 天净可修指纹 = 1 个, 比生产池差一个数量级。
-    logstores: cloudonlineapi,cloudmanageapi,cloudframeworkapi,cloudreportapi,order-service,passport-service,data-service,chat-service
+    logstores: cloudonlineapi,cloudmanageapi,cloudframeworkapi,cloudreportapi,order-service,passport-service,data-service
     # passport-service: " ERROR " 短语命中 2979/24h 里 99% 是 WARN(login error 等业务提示),
     #   靠 SlsErrorPuller.parse() 的级别二次校验挡掉, 实际入台账的只有个位数。
     # data-service: 日志 pattern 与其它服务不同(无 [文件:行号] 段), 当前 parse() 解析不了;
@@ -66,8 +75,9 @@ autofix:
     passport-service: /Users/weizy/IdeaProjects/passport_service
     data-service: /Users/weizy/IdeaProjects/data-service
     # logstore 名带连字符、目录带下划线(chat_service), 与 order-service/passport-service 同构。
-    # 只建映射不进 patch.include-services: 本轮只要"诊断+卡片"的产量,
-    # 补丁链路等指纹质量与敏感包命中率看清楚再开——接进来就建分支提 MR 是不可逆的
+    # 2026-11-10: chat-service 已从 logstores 与 patch.include-services 双双移除(不归属本团队)。
+    # 这条映射**故意留着**: 它是惰性配置(repos 按 logstore 名反查, 不拉取该 logstore 就永不命中),
+    # 将来若要重新接入, 不必再查一次目录名与连字符/下划线的对应关系。
     chat-service: /Users/weizy/IdeaProjects/chat_service
     # appserver logstore 对应仓库(artifactId=app_server, logback 输出 logs/appserver*.log)。
     # 源码根是 legacy 的 src/com/... 而非 src/main/java; 路径取自 git ls-tree, 该布局可正常定位。
