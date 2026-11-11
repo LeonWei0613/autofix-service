@@ -48,11 +48,13 @@ POST /admin/{afNo}/patch-deliver?confirm={afNo}
 
 与既有两条路径的关系：
 
-| 通道 | pipelineDryRun | 白名单 | 写台账 | pattern_case | 报告目录 | 快照目录 |
-|---|---|---|---|---|---|---|
-| 调度流水线 | = 配置 | 查 | 查（`!dryRun` 才写） | 记 | `reports/` | 无 |
-| REPLAY（回放） | **恒 true** | **跳过** | 不写 | 不记 | `reports/dryrun/` | `reports/replay/` |
-| **DELIVER（本次新增）** | **false** | **查** | **写** | **记** | `reports/` | `reports/deliver/` |
+| 通道 | pipelineDryRun | 白名单 | 写台账 | pattern_case | 诊断卡片 | 交付卡片 | 报告目录 | 快照目录 |
+|---|---|---|---|---|---|---|---|---|
+| 调度流水线 | = 配置 | 查 | 查（`!dryRun` 才写） | 记 | **推** | 有远端产物时推 | `reports/` | 无 |
+| REPLAY（回放） | **恒 true** | **跳过** | 不写 | 不记 | 不推 | 不推（走不到 ⑥） | `reports/dryrun/` | `reports/replay/` |
+| **DELIVER** | **false** | **查** | **写** | **记** | 不推 | 有远端产物时推 | `reports/` | `reports/deliver/` |
+
+> 交付卡片一列是 2026-11-11 补的，见七、交付可见性。
 
 ## 三、技术方案
 
@@ -233,8 +235,97 @@ DELIVER 与流水线共用报告路径，`ReportWriter.write` 是覆盖写；而
 | 4 | 交付前的「补丁是否仍适用于当前 master」无独立闸门 | 本次基线 `origin/master@9209e22`（10-19）与执行时的最新 master 已差 13 个提交。`ensure()` 会重新 fetch 取当前 master，且 `git apply` 失败会 ABORTED，所以不会推错东西；但**四 gate 是在新基线上重跑的**，报告里的审查结论对应的就是新基线，这一点报告未显式声明 |
 | 5 | DELIVER 未做「同一工单重复交付」的防护 | 对同一 afNo 连调两次会尝试建同名分支 → `git switch -c` 失败 → 返回 `fix 分支创建失败`。语义上能挡住，但报错不友好，也没提示"这条已经交付过、MR 在哪"。可先查台账 `mr_url` 非空则直接返回既有 MR |
 | 6 | `unit-test✓` 仍是空过 | 本次四 gate 里的 `unit-test✓` 依旧是「找不到对应测试类 → passWithNote → 渲染成 ✓」，`mvn test` 未被调用。见《【Bug修复】多模块仓库编译门失效与审查归因错位》遗留待办 5。**在 full 模式下这条的可信度问题被放大了**：它现在是 MR 审查证据链的一部分 |
+| 7 | 交付卡片未在真实钉钉上渲染过 | 见 7.4。卡片文本已逐字断言、`fit()` 长度已验，但**钉钉客户端的实际排版效果未确认**（钉钉 markdown 对 `>` 引用嵌套、代码块、加粗的支持与标准 markdown 有差异，而这类差异不报错、只是渲染错乱）。下一次真实交付时必须回看群里那张卡片；若渲染异常，参考 `DingMarkdown` 里已沉淀的约束 |
+| 8 | 交付卡片无频率上限 | 一次只推一张、且只在产生远端产物时推，正常情况下不会刷屏。但若将来把 `max-per-run` 调大且某轮集中产生多个 MR，会连着推多张。可考虑按轮聚合（与日报同机制），但**现阶段不值得做**：白名单内能过红线的样本本来就极少 |
 
-## 七、附：产物位置
+## 七、交付可见性（2026-11-11 补）
+
+### 7.1 起因：一个被遗漏的缺口
+
+用户问：「自动修复了某个 bug，我们的推送消息会有所体现吧」。查代码后的答案是**不会**，三重证据：
+
+1. **时序上不可能**：`AutoFixPipeline:403` 构造卡片 → `:417` 推送 → `:425` 才跑补丁链路。
+   卡片构造时补丁结果还不存在（这个顺序本身是对的，注释写明「推送不可逆必须先发生」）
+2. **`CardBuilder.build` 的签名里根本没有 `PatchFlowResult`**：六个参数，拿不到数据。
+   卡片里唯一出现的 `patch` 是 LLM 建议方案里的**未验证片段**（截断 300 字），与真实交付物无关
+3. **日报也没有补丁维度**：`DigestService` 里 grep `mr|MR|branch|分支|patch|补丁` **零命中**，
+   `FixRecordStore.Stats` 也没有 `patched`/`mrCreated` 字段
+
+后果（四条，都不是假设）：
+
+- **重复劳动**：群里的人看到卡片 =「有个 bug + 诊断 + 标记命令」，不知道系统已经产出了可合并的 MR
+- **MR 静默烂掉**：MR 310 当时就处于这个状态——建好了、可合并，但没有任何通知触达团队
+- **闭环断裂**：合完需人工调 `/merged`，而**没人知道要调**（没推送提过）→ 台账永远 OPEN →
+  复现时继续提醒 → 变成幽灵单，与《【优化】…》待办 7 的 `markStatus` 问题叠加
+- **日报数字永远不降**：它一直被算进「待处理」
+
+### 7.2 A：交付卡片
+
+新增 `card/DeliveryNotifier`，**在 `PatchFlow` 的 ⑥ 里调用**。
+
+| 设计点 | 选择 | 理由 |
+|---|---|---|
+| 放哪一层 | `PatchFlow` ⑥ | 那里是远端产物诞生的**唯一地点**，调度轮与人工交付两条路都经过，谁也不可能漏推；回放通道 `pipelineDryRun=true` 走不到 ⑥，天然不推 |
+| 为何不放两个调用方 | 否决 | 除了重复代码，还会逼 `PatchReplayService` 持有卡片协作者（它有一条测试专门钉住“不持有”） |
+| 推哪些 outcome | 仅 `MR_CREATED` / `MR_FALLBACK` | 判据是「远端是否留下了需要人接手的东西」。`PATCHED`（dry-run 产物）没任何待办，推了就是噪声；四种失败态也不推（诊断卡片已发过，失败面由日报聚合） |
+| 通知失败 | 只记日志，**不抛异常** | 此时分支/MR 已在远端，抛异常会让 outcome 与远端真实状态不一致，排查时更难对账 |
+| 钉钉标题 | 新增 `send(markdown, title)` 重载，交付卡用「AutoFix 交付」 | 沿用「AutoFix 诊断」会让通知与内容不符，人按诊断卡的心智模型看完就划走 |
+| `Delivery` 用 record 而不直接收 `PatchFlowResult` | 避免 `card` 包反向依赖 `patch` 包（而 PatchFlow 又依赖本类）形成包级循环 |
+
+卡片内容：首行就说清「要不要你动手」→ 服务/修复标题/变更半径/审查轮数/分支 →
+**「需要你做的」两步**（合 MR；合完回填台账）→ 报告路径。
+其中回填命令 **必须带 `by` 参数**：`/merged` 的 `by` 是 `@RequestParam` 必填，
+少写会 400，而人看到 400 通常就放弃了——闭环就断在最后一步。MR 链接**不过 `escape()`**
+（它会把 `[]` 换成中文括号，链接必须逐字保真才能复制）。
+
+### 7.3 C：日报加补丁维度
+
+- **`FixRecordStore.pendingDeliveries()`**：查 `merged_by IS NULL` 且（`mr_url` 或 `branch_name` 非空）的工单。
+  三个关键取舍：
+  - 不能从 `currentSnapshot()` 推：`FixRecord` 里根本没有 `mr_url`/`branch_name`（那两列只在
+    `updatePatchInfo`/`markMerged` 路径上读写）
+  - **不按指纹去重**（与 `currentSnapshot` 相反）：`updatePatchInfo` 是按 `af_no` 主键写的，
+    分支/MR 属于具体那一行；按 `MAX(rowid)` 取会把旧行上的 MR 信息遮掉
+  - 过滤用 `merged_by IS NULL` 而不是 `resolve_status`：`markMerged` 按 `af_no` 写而
+    `markStatus` 按指纹 `MAX(rowid)` 写，两者可能落在不同行上，`merged_by` 才是权威字段
+- **分节放在所有分节最前**：其余分节都是“系统发现了问题，等人去看”，只有这一节是
+  “系统已经把活干完了，只差人点一下”。附带好处：`DingMarkdown.fit()` 从**尾部**截断，
+  而日报已接近 5500 字上限（实测 5191），排在前面的本节不会被截掉
+- **有待交付时绝不跳过日报**：`send-when-empty=false` 的静默判断加了 `deliveries.isEmpty()` 前置——
+  为了让日报“安静”而把待合并的 MR 吞掉，恰恰是 MR 静默烂掉的原因
+- **`MR_FALLBACK` 用加粗文案单独标出**：它需要人做的事更多（要先去仓库手工建 MR），
+  排一个格式会让读者以为点链接就行
+- **时长按量级递降选单位**（分钟/小时/天）：统一用天时整数除法会把“挂了 21 小时”渲染成
+  “已挂 0 天”，看上去像刚刚才建的——而这个字段的作用恰恰是传达紧迫度
+
+### 7.4 验证
+
+- 单测 213 → **228** 全绿（+15）：`DeliveryNotifierTest` 12 例（outcome 门控表驱动、
+  卡片内容、`by` 参数存在、链接不被转义、独立标题、推送失败/抛异常均不影响交付、超长截断）
+  + `PatchFlowOutcomeMappingTest` 3 例（MR_CREATED 通知内容、MR_FALLBACK 也通知、dry-run 不通知）
+- **C 已用真实数据端到端验证**（`/admin/digest/preview` 只渲染不推送）：
+  总览行出现「🔀 补丁已交付待人工接手 1 个」，分节列出 `AF-20261109-335 · cloudonlineapi ·
+  MR 待合并 · 审查 1 轮 · 已挂 21 小时` + MR 链接原文 + 带 `by` 的回填命令。
+  时长与 sqlite 核算一致（`strftime('%s','now')-updated_at` = 21.64 小时）
+- **A 尚未真实发过钉钉**：交付卡片只能在一次真实交付中验证渲染效果（重跑 335 会因
+  `fix/AF-20261109-335` 分支已存在而在 `git switch -c` 就失败，还会制造垃圾分支）。
+  目前覆盖仅到单测层面（卡片文本逐字断言 + 门控 + 异常兜底），**钉钉端的实际渲染效果待下次交付确认**
+
+### 7.5 本轮问题记录
+
+1. **我先前「没有测试走到 ⑥」的判断是错的**。我只查了 `PatchFlowOutcomeMappingTest`
+   就下了结论，而 `PatchFlowDryRunBoundaryTest` 里的 `fullModeWithoutDryRunFlagDoesReachRemote`
+   一直就在走 ⑥。后果是新增的 `reportWriter.reportDir()` 调用没 stub，`mvn test` 报 NPE。
+   **教训：说“没有 X”之前必须全库 grep，查一个文件不算查**
+2. **漏 import 导致编译失败**：给 `PatchFlowDryRunBoundaryTest` 加了 `DeliveryNotifier` 字段与
+   构造参数，却忘了加 import。靠先查再编译才发现，否则又是一轮白跑的 `mvn test`
+3. **又两次用 unicode 转义写错汉字**：「协作者」写成繁体「協作者」、「牵扯」写成繁体「牽扯」。
+   这是本周期第 6/7 次同类错误，且**繁体字是新的失效模式**（以前是形近字/码点相邻）。
+   已把繁体字表加入机械扫描（整个代码库都是简体中文，任何繁体字都可疑）
+4. **为了用掉一个 import 而硬凑了一个测试**（`matcherImportIsUsed`），自查后删除。
+   测试的存在理由只能是钉住行为，不能是满足编译器
+
+## 八、附：产物位置
 
 | 产物 | 路径 |
 |---|---|
@@ -245,4 +336,5 @@ DELIVER 与流水线共用报告路径，`ReportWriter.write` 是覆盖写；而
 | 交付后的工单报告 | `~/.autofix/reports/AF-20261109-335.md` |
 | 演练期服务日志 | `logs/autofix-20261110-fulldril.log`（含隔离验证：启动轮零远端动作） |
 | 演练后服务日志 | `logs/autofix-20261110-afterdrill.log` |
+| 交付可见性（七章）验证日志 | `logs/autofix-20261111-deliverycard.log`；日报预览走 `GET /admin/digest/preview`（只渲染不推送） |
 | 相关提交 | 见 `git log`：本次改动（端点 + 双通道 + 标题修复 + 测试）与其前置的 `34b3307`/`c9755f6` |
