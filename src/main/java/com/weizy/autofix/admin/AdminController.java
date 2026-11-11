@@ -427,7 +427,9 @@ public class AdminController {
      *   配置始终是唯一权威, 本端点不绕过它;
      * - 准入必须过 include-services 白名单(回放通道才刻意跳过);
      * - 会写台账 patch 列、会记 pattern_case——因为它就是一次真实交付, 不是验证;
-     * - 不推卡片(卡片是"发现新问题"的语义, 人工触发不该刷屏);
+     * - 不推**诊断**卡片(那是"发现新问题"的语义, 人工触发不该刷屏);
+     *   但若真在远端产生了 MR/分支, PatchFlow 会推一张**交付**卡片——那是待人办事项,
+     *   不推就等于让 MR 静默烂掉(没人知道要合, 也没人知道合完要回填台账);
      * - 覆盖 reports/{afNo}.md 前会先备份到 reports/backup/(那份文件同时是回放的证据来源)。
      *
      * @param confirm 必须原样回传 afNo。误触的代价是一个真实分支 + 一个真实 MR,
@@ -471,9 +473,10 @@ public class AdminController {
         out.put("snapshotPath", r.snapshotPath());
         out.put("elapsedMs", r.elapsedMs());
         out.put("boundary", props.getPatch().full()
-                ? "真实交付: 未推卡片; 已写台账 patch 列(pattern_case 仅在有模式命中时记录);"
-                        + " 合并动作需人工在平台执行, 完成后 POST /admin/" + afNo + "/merged 闭环台账"
-                : "patch.mode=" + mode + ", 仍停在审查之后: 未建分支未提 MR(要真交付先把 mode 配成 full)");
+                ? "真实交付: 未推诊断卡片; 已写台账 patch 列(pattern_case 仅在有模式命中时记录);"
+                        + " 若已产生 MR/分支, PatchFlow 会另推一张交付卡片;"
+                        + " 合并动作需人工在平台执行, 完成后 POST /admin/" + afNo + "/merged?by=<名字> 闭环台账"
+                : "patch.mode=" + mode + ", 仍停在审查之后: 未建分支未提 MR、无交付卡片(要真交付先把 mode 配成 full)");
         return out;
     }
 

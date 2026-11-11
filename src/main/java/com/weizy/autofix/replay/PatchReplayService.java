@@ -62,8 +62,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * 只认同指纹 MAX(rowid) 的限制, 所以能准确落到被触发的那一条工单上。
  *
  * <h2>两个通道共同点</h2>
- * 都**不推卡片**: 卡片是"发现新问题"的通知语义, 人工触发既不是新问题,
- * 也不该让群里的人被一次内部操作刷屏(结构性保证见 replayServiceHoldsNoCardCollaborator)。
+ * 都**不推诊断卡片**: 诊断卡片是"发现新问题"的通知语义, 人工触发既不是新问题,
+ * 也不该让群里的人被一次内部操作刷屏(结构性保证见 replayServiceHoldsNoCardCollaborator:
+ * 本类不持有卡片协作者)。
+ * 但**交付卡片是另一回事**: 若 DELIVER 真的走到 ⑥ 并在远端产生了东西(MR/分支),
+ * PatchFlow 会推一张交付卡片——那是"有活等你接手"的待办, 不推就等于让 MR 静默烂掉。
+ * 它由 PatchFlow 内部的 DeliveryNotifier 发, **不经本类**, 所以上面那条结构性保证依然成立。
+ * REPLAY 永远走不到 ⑥, 因此两种卡片都不会推。
  * 都会**重跑 LLM 诊断**(台账不存 patch 原文, 只存结论), 所以同一工单两次结果会有方差。
  * 与流水线 dry-run 的区别: 流水线试跑是**新拉一轮日志**走全链路, 这里是**按台账重建历史现场**。
  */
@@ -73,9 +78,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class PatchReplayService {
 
     private static final DateTimeFormatter SNAP_TS = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
-    /** 两个通道都不构造也不推送卡片; 报告里这一栏显式写明, 而不是留空让人以为渲染失败 */
+    /** 两个通道都不构造也不推送**诊断**卡片; 报告里这一栏显式写明, 而不是留空让人以为渲染失败。
+     *  注: 交付卡片是另一回事——它由 PatchFlow 在 ⑥ 产生远端产物时推, 与本占位符无关 */
     private static final String CARD_PLACEHOLDER = "(回放通道: 不构造卡片, 不推送钉钉)";
-    private static final String CARD_PLACEHOLDER_DELIVER = "(人工触发交付: 不构造卡片, 不推送钉钉)";
+    private static final String CARD_PLACEHOLDER_DELIVER =
+            "(人工触发交付: 不构造诊断卡片; 若产生 MR/分支则另推一张交付卡片)";
 
     private final FixRecordStore ledger;
     private final AutoFixProperties props;
@@ -435,7 +442,8 @@ public class PatchReplayService {
                         + (d.patchReady() ? "(具备补丁资格)" : "(不具备补丁资格)"))
                 .orElse("未产出")).append('\n');
         sb.append("- 边界: ").append(deliver
-                ? "不推卡片 · **会**写台账 patch 列 · **会**记 pattern_case · 是否建分支/提 MR 取决于 patch.mode"
+                ? "不推诊断卡片 · **会**写台账 patch 列 · **会**记 pattern_case(仅在有模式命中时) · "
+                        + "是否建分支/提 MR 取决于 patch.mode, 真建了则另推一张交付卡片"
                 : "不推卡片 · 不进 pattern_case · 不写台账 · 不建分支不提 MR").append('\n');
         return sb.toString();
     }
@@ -469,15 +477,17 @@ public class PatchReplayService {
         if (deliver) {
             sb.append("- 边界声明: 本次为**人工触发的真实交付**, patch.mode=")
                     .append(props.getPatch().getMode())
-                    .append("; 已写台账 patch 列、未推卡片")
+                    .append("; 已写台账 patch 列、未推诊断卡片")
                     // pattern_case 只在有模式命中时才记(PatchFlow.recordCase 以 pattern 为键),
                     // 写死"已记"会让报告说一套、台账里却是 0 条——首次真实交付就出现了这个不一致
-                    .append(pattern.isPresent() ? "、已记 pattern_case。"
-                            : "(本次无模式命中, 故未记 pattern_case)。")
+                    .append(pattern.isPresent() ? "、已记 pattern_case" : "(本次无模式命中, 故未记 pattern_case)")
+                    // 交付卡片由 PatchFlow 在产生远端产物时推, 本类不参与也不知晓它是否发成功,
+                    // 所以不能在这里写"已推", 只能说清规则
                     .append(props.getPatch().full()
-                            ? "合并动作仍需人工在平台上执行, 完成后 POST /admin/" + r.afNo()
+                            ? "。若已产生 MR/分支, PatchFlow 会另推一张交付卡片;"
+                                    + " 合并动作仍需人工在平台上执行, 完成后 POST /admin/" + r.afNo()
                                     + "/merged 闭环台账。"
-                            : "当前 mode 非 full, 因此仍停在审查之后、未建分支未提 MR;"
+                            : "。当前 mode 非 full, 因此仍停在审查之后、未建分支未提 MR、也无交付卡片;"
                                     + " 要真的交付需先把 mode 配成 full。")
                     .append('\n');
         } else {

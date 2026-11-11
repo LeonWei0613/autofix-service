@@ -1,5 +1,6 @@
 package com.weizy.autofix.patch;
 
+import com.weizy.autofix.card.DeliveryNotifier;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.gitops.GitBranchOperator;
 import com.weizy.autofix.gitops.MrPublisher;
@@ -12,6 +13,7 @@ import com.weizy.autofix.report.ReportWriter;
 import com.weizy.autofix.review.ReviewPipeline;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -65,6 +67,7 @@ class PatchFlowOutcomeMappingTest {
     private final FixRecordStore ledger = mock(FixRecordStore.class);
     private final PatternCaseStore cases = mock(PatternCaseStore.class);
     private final ReportWriter reportWriter = mock(ReportWriter.class);
+    private final DeliveryNotifier notifier = mock(DeliveryNotifier.class);
 
     private PatchFlow flow;
 
@@ -79,7 +82,7 @@ class PatchFlowOutcomeMappingTest {
         when(worktrees.ensure(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
         when(applier.apply(any(), anyString())).thenReturn(null);
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
-                branches, mrPublisher, ledger, cases, reportWriter);
+                branches, mrPublisher, ledger, cases, reportWriter, notifier);
     }
 
     private void stubReview(ReviewPipeline.ReviewStatus status, String reason) {
@@ -233,5 +236,75 @@ class PatchFlowOutcomeMappingTest {
         assertNull(PatchFlow.diagnosisTitle(new LlmDiagnosis()));
         assertNull(PatchFlow.diagnosisTitle(null));
         // null 是合法返回值: GitBranchOperator 退回 "自动修复", MrPublisher 退回 "fix: {afNo}"
+    }
+
+    // ==================== ⑥ 交付通知: 只有真在远端留下东西才推 ====================
+    // 这一组是 2026-11-10 补的: 此前本文件**没有任何用例走到 ⑥**,
+    // 于是"交付完成后到底通知不通知人"这件事完全没被测试盖住。
+
+    @Test
+    void mrCreatedNotifiesDeliveryWithRemoteArtifacts() {
+        props.getPatch().setMode("full");
+        stubReview(ReviewPipeline.ReviewStatus.PASSED, null);
+        when(worktrees.newPath(anyString(), anyString(), any()))
+                .thenReturn(Path.of("/tmp/autofix-wt/svc-merge-AF-T-1"));
+        when(branches.publish(anyString(), anyString(), any(), any(), anyString(), any()))
+                .thenReturn(new GitBranchOperator.PublishResult(
+                        "PUBLISHED", "fix/AF-T", "merge/AF-T", null));
+        when(mrPublisher.create(anyString(), anyString(), any(), anyString(), any()))
+                .thenReturn(new MrPublisher.MrResult("MR_CREATED", "https://codeup.example/change/310"));
+        when(reportWriter.reportDir(false)).thenReturn(Path.of("/tmp/reports"));
+
+        PatchFlow.PatchFlowResult r = run();
+
+        assertEquals("MR_CREATED", r.outcome());
+        ArgumentCaptor<DeliveryNotifier.Delivery> cap =
+                ArgumentCaptor.forClass(DeliveryNotifier.Delivery.class);
+        verify(notifier).notify(cap.capture());
+        DeliveryNotifier.Delivery d = cap.getValue();
+        assertTrue(d.notifiable(), "MR_CREATED 必须被当成可通知的交付");
+        assertEquals("AF-T", d.afNo());
+        assertEquals("svc", d.service());
+        // 分支名优先取 merge 分支: 人工要合的就是它, 报 fix 分支会让人合错基准
+        assertEquals("merge/AF-T", d.branchName());
+        assertEquals("https://codeup.example/change/310", d.mrUrl());
+        // 标题走 pattern 优先(PATTERN.title = "空指针未判空"), 而不是退化成 afNo
+        assertEquals("空指针未判空", d.title());
+        assertEquals("/tmp/reports/AF-T.md", d.reportPath());
+    }
+
+    @Test
+    void mrFallbackAlsoNotifiesBecauseBranchNeedsHumanAction() {
+        props.getPatch().setMode("full");
+        stubReview(ReviewPipeline.ReviewStatus.PASSED, null);
+        when(worktrees.newPath(anyString(), anyString(), any()))
+                .thenReturn(Path.of("/tmp/autofix-wt/svc-merge-AF-T-1"));
+        when(branches.publish(anyString(), anyString(), any(), any(), anyString(), any()))
+                .thenReturn(new GitBranchOperator.PublishResult(
+                        "PUBLISHED", "fix/AF-T", "merge/AF-T", null));
+        // 降级: 分支已推但 MR 未建成(无凭证/服务未映射 project-ids)
+        when(mrPublisher.create(anyString(), anyString(), any(), anyString(), any()))
+                .thenReturn(new MrPublisher.MrResult("MR_FALLBACK", "https://codeup.example/repo"));
+        when(reportWriter.reportDir(false)).thenReturn(Path.of("/tmp/reports"));
+
+        PatchFlow.PatchFlowResult r = run();
+
+        assertEquals("MR_FALLBACK", r.outcome());
+        ArgumentCaptor<DeliveryNotifier.Delivery> cap =
+                ArgumentCaptor.forClass(DeliveryNotifier.Delivery.class);
+        verify(notifier).notify(cap.capture());
+        assertTrue(cap.getValue().notifiable(),
+                "降级也必须通知: 分支已推到远端, 需要人去手工建 MR, 不推就无人知道");
+    }
+
+    @Test
+    void dryRunStopsBeforeAnyRemoteOrNotification() {
+        // setUp 默认 mode=dry-run: ⑤ 就返回, 绝不能走到分支/MR/通知
+        stubReview(ReviewPipeline.ReviewStatus.PASSED, null);
+
+        PatchFlow.PatchFlowResult r = run();
+
+        assertEquals("PATCHED", r.outcome());
+        verifyNoInteractions(notifier, branches, mrPublisher);
     }
 }

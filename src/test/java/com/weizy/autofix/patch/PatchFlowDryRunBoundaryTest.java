@@ -1,5 +1,6 @@
 package com.weizy.autofix.patch;
 
+import com.weizy.autofix.card.DeliveryNotifier;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.gitops.GitBranchOperator;
 import com.weizy.autofix.gitops.MrPublisher;
@@ -22,6 +23,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -57,6 +59,7 @@ class PatchFlowDryRunBoundaryTest {
     private final FixRecordStore ledger = mock(FixRecordStore.class);
     private final PatternCaseStore cases = mock(PatternCaseStore.class);
     private final ReportWriter reportWriter = mock(ReportWriter.class);
+    private final DeliveryNotifier notifier = mock(DeliveryNotifier.class);
 
     private PatchFlow flow;
 
@@ -70,11 +73,13 @@ class PatchFlowDryRunBoundaryTest {
         when(worktrees.ensure(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
         // full 路径会取 merge worktree 路径并 toString(), 不 stub 就是 NPE 而不是真实失败
         when(worktrees.newPath(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc-merge"));
+        // 同理: ⑥ 里的交付通知要拼报告绝对路径, reportDir 不 stub 就返回 null → NPE
+        when(reportWriter.reportDir(anyBoolean())).thenReturn(Path.of("/tmp/reports"));
         when(applier.apply(any(), anyString())).thenReturn(null);
         when(reviewPipeline.review(any(), anyInt(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
                 ReviewPipeline.ReviewStatus.PASSED, 2, List.of("compile✓"), DIFF, null));
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
-                branches, mrPublisher, ledger, cases, reportWriter);
+                branches, mrPublisher, ledger, cases, reportWriter, notifier);
     }
 
     private LlmDiagnosis diagnosis() {
@@ -144,6 +149,9 @@ class PatchFlowDryRunBoundaryTest {
         verify(branches).publish(eq("AF-T"), eq("svc"), eq(REPO), any(), anyString(), any());
         verify(mrPublisher).create(eq("AF-T"), eq("svc"), eq(REPO), eq("merge/AF-T"), any());
         verify(cases).insert(eq(PATTERN.key()), eq("AF-T"), anyString(), eq("STABLE"));
+        // 走到 ⑥ 并真的拿到 MR 就必须发交付通知: 不发就等于让 MR 静默烂掉
+        // (没人知道要合, 也没人知道合完要调 /merged 回填台账)
+        verify(notifier).notify(any());
     }
 
     @Test

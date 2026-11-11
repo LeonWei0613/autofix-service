@@ -7,6 +7,7 @@ import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.exempt.ExemptionStore;
 import com.weizy.autofix.ledger.FixRecordStore;
 import com.weizy.autofix.ledger.FixRecordStore.FixRecord;
+import com.weizy.autofix.ledger.FixRecordStore.PendingDelivery;
 import com.weizy.autofix.ledger.FixRecordStore.Stats;
 import com.weizy.autofix.ledger.PatternLibrary;
 import com.weizy.autofix.ledger.ResolveStatus;
@@ -65,13 +66,16 @@ public class DigestService {
         Map<String, Object> out = new LinkedHashMap<>();
         Stats stats = ledger.stats();
         List<FixRecord> snapshot = ledger.currentSnapshot();
+        List<PendingDelivery> deliveries = ledger.pendingDeliveries();
         // sendWhenEmpty=false 时安静跳过; 默认仍发 —— 一张"今天没有未关闭项"的卡片
-        // 比没有卡片更有价值, 因为它证明了系统确实在跑
-        if (nothingPending(stats) && !props.getDigest().isSendWhenEmpty()) {
+        // 比没有卡片更有价值, 因为它证明了系统确实在跑。
+        // 但有待交付的 MR 时**绝不跳过**: 那是已经干完、只差人点一下的活,
+        // 为了让日报"安静"而把它吞掉, 恰恰是 MR 静默烂掉的原因
+        if (deliveries.isEmpty() && nothingPending(stats) && !props.getDigest().isSendWhenEmpty()) {
             out.put("skipped", "无未关闭项且 digest.send-when-empty=false");
             return out;
         }
-        String card = render(stats, snapshot);
+        String card = render(stats, snapshot, deliveries);
         Path saved = archive(card);
         boolean sent = cardSender.send(card);
         out.put("sent", sent);
@@ -80,24 +84,25 @@ public class DigestService {
         out.put("fixing", stats.fixing());
         out.put("silent", stats.silent());
         out.put("recurred", stats.recurred());
+        out.put("pendingDeliveries", deliveries.size());
         if (saved != null) {
             out.put("archive", saved.toString());
         }
-        log.info("日报推送={}: 待处理{} 复发{} 处理中{} 待确认{}", sent,
-                stats.open(), stats.recurred(), stats.fixing(), stats.silent());
+        log.info("日报推送={}: 待处理{} 复发{} 处理中{} 待确认{} 待交付{}", sent,
+                stats.open(), stats.recurred(), stats.fixing(), stats.silent(), deliveries.size());
         return out;
     }
 
     /** 只生成不推送: 调格式时用它, 免得每改一次就往群里发一张 */
     public String preview() {
-        return render(ledger.stats(), ledger.currentSnapshot());
+        return render(ledger.stats(), ledger.currentSnapshot(), ledger.pendingDeliveries());
     }
 
     private boolean nothingPending(Stats s) {
         return s.open() == 0 && s.recurred() == 0 && s.fixing() == 0 && s.silent() == 0;
     }
 
-    String render(Stats stats, List<FixRecord> snapshot) {
+    String render(Stats stats, List<FixRecord> snapshot, List<PendingDelivery> deliveries) {
         int top = Math.max(1, props.getDigest().getTopStale());
         StringBuilder sb = new StringBuilder();
         sb.append("### AutoFix 日报 · ").append(LocalDateTime.now().format(DAY)).append('\n');
@@ -114,6 +119,12 @@ public class DigestService {
         sb.append("**误报率** ").append(stats.falsePositiveRate())
                 .append(" | **治理率** ").append(stats.resolveRate())
                 .append(" | **累计命中** ").append(stats.totalHits()).append(" 次").append(BR);
+        if (deliveries != null && !deliveries.isEmpty()) {
+            // 单独一行而不是挤进上面三行: 这是全卡里**唯一一件已经干完、只差人点一下**的事,
+            // 混在待处理/误报率那堆统计里就会被当成又一个数字划过去
+            sb.append("**🔀 补丁已交付待人工接手** ").append(deliveries.size())
+                    .append(" 个(详见下方分节)").append(BR);
+        }
         if (stats.archived() > 0) {
             // 归档行不进下面任何分节(它们指纹失配, 人对着也做不了什么),
             // 但台账里确实存在 —— 完全不提的话, 有人直接查 sqlite 会发现数字对不上,
@@ -123,6 +134,7 @@ public class DigestService {
                     .append(BR);
         }
 
+        deliverySection(sb, deliveries);
         section(sb, "🔁 复发(此前已下结论却又出现, 优先看)", byStatus(snapshot, ResolveStatus.RECURRED), -1);
         section(sb, "🐢 长期未修(按首次发现排序)", stalest(byStatus(snapshot, ResolveStatus.OPEN)), top);
         section(sb, "⏳ 待确认已解决(自动探测, 需人工点头)", byStatus(snapshot, ResolveStatus.SILENT), -1);
@@ -135,6 +147,51 @@ public class DigestService {
         sb.append("台账: curl '").append(adminBase.admin("ledger"))
                 .append("' | 预览: ").append(adminBase.host()).append("/admin/digest/preview");
         return DingMarkdown.fit(sb.toString());
+    }
+
+    /**
+     * 待人工接手的交付分节。
+     *
+     * 放在所有分节**最前**: 其余分节都是"系统发现了问题, 等人去看",
+     * 只有这一节是"系统已经把活干完了, 只差人点一下合并"——单位投入的产出最高,
+     * 也最容易被漏掉(交付卡片只在产生那一刻推一次, 被刷过去就没了)。
+     * 放最前还有一个副作用是好的: DingMarkdown.fit() 从**尾部**截断,
+     * 日报已接近 5500 字上限(实测 5191), 排在前面的本节不会被截掉。
+     *
+     * MR_FALLBACK(只推了分支、MR 未建成)用加粗文案单独标出: 它需要人做的事更多
+     * (要先去仓库手工建 MR), 如果和已建 MR 的排一个格式, 读者会以为点链接就行。
+     * 挂了多少天也列出来: 一个挂了 9 天的 MR 和一个刚建 1 小时的, 处理优先级完全不同。
+     */
+    private void deliverySection(StringBuilder sb, List<PendingDelivery> rows) {
+        if (rows == null || rows.isEmpty()) {
+            return;
+        }
+        sb.append('\n').append("#### 🔀 补丁已交付, 等人工接手 ").append(rows.size()).append(" 个").append('\n');
+        long nowSec = System.currentTimeMillis() / 1000;
+        for (PendingDelivery d : rows) {
+            // 按量级递降选单位而不是统一用天: 整数除法会把"挂了 21 小时"渲染成"已挂 0 天",
+            // 看上去像刚刚才建的——而这个字段的作用恰恰是传达紧迫度, 算错就失去意义
+            long waited = Math.max(0, nowSec - d.updatedAt());
+            String waitedText = waited < 3600 ? (waited / 60) + " 分钟"
+                    : waited < 86400 ? (waited / 3600) + " 小时"
+                    : (waited / 86400) + " 天";
+            sb.append("> ").append(DingMarkdown.escape(d.afNo())).append(" · ")
+                    .append(DingMarkdown.escape(d.service())).append(" · ")
+                    .append(d.mrCreated() ? "MR 待合并" : "**分支已推但 MR 未建成, 需手工建 MR**")
+                    .append(" · 审查 ").append(d.reviewRounds()).append(" 轮")
+                    .append(" · 已挂 ").append(waitedText).append(BR);
+            // 链接不过 escape(): 它会把 [] 换成中文括号, 链接必须逐字保真才能复制
+            if (d.mrCreated()) {
+                sb.append(">   ").append(d.mrUrl()).append(BR);
+            } else if (d.branchName() != null && !d.branchName().isBlank()) {
+                sb.append(">   分支: `").append(DingMarkdown.escape(d.branchName()))
+                        .append("` → 目标 b_merge").append(BR);
+            }
+        }
+        // by 是 /merged 的必填参数: 少写会 400, 而人看到 400 通常就放弃了,
+        // 台账于是永远停在 OPEN —— 交付看似完成, 闭环却断在最后一步
+        sb.append("> 合并后回填台账: curl -X POST '")
+                .append(adminBase.admin("{工单号}/merged?by=<你的名字>")).append("'").append(BR);
     }
 
     /** 一个状态分节; 空节整节不显示(每天列八个"无"没人会读); limit<0 表示全列 */

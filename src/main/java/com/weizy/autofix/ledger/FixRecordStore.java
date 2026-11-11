@@ -591,6 +591,58 @@ public class FixRecordStore {
         return out;
     }
 
+    /**
+     * 待人工接手的交付清单: 已建 MR 或已推分支, 但台账尚未确认合入的工单。
+     *
+     * 为何需要它: 交付卡片可能被群消息刷过去, 而 MR 不会自己合。没人在日报里看到它,
+     * 它就会静默烂掉: 工单永远 OPEN、复现时继续提醒、日报"待处理"永远不降。
+     * 日报每日重列一次就是它的兜底。
+     *
+     * 为何不能从 currentSnapshot() 推: {@link FixRecord} 里根本没有 mr_url/branch_name
+     * (那两个列只在 updatePatchInfo/markMerged 路径上读写), 快照拿不到。
+     *
+     * 不按指纹去重(与 currentSnapshot 不同): updatePatchInfo 是按 **af_no 主键**写的,
+     * 分支/MR 属于具体那一条工单行; 按 MAX(rowid) 取会把旧行上的 MR 信息遮掉。
+     * 过滤条件用 merged_by IS NULL 而不是 resolve_status: markMerged 按 af_no 写,
+     * 而 markStatus 按指纹的 MAX(rowid) 写, 两者可能落在不同行上——merged_by 才是
+     * "这条交付确认合入了"的权威字段。
+     *
+     * 排序按 updated_at **升序**: 挂最久的排最前, 日报要的是催办而不是展示最新成果。
+     */
+    public List<PendingDelivery> pendingDeliveries() {
+        String sql = "SELECT af_no, service, branch_name, mr_url, review_rounds, updated_at " +
+                "FROM fix_record WHERE merged_by IS NULL " +
+                "AND ((mr_url IS NOT NULL AND mr_url <> '') " +
+                "  OR (branch_name IS NOT NULL AND branch_name <> '')) " +
+                "ORDER BY updated_at ASC";
+        List<PendingDelivery> out = new ArrayList<>();
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                out.add(new PendingDelivery(rs.getString("af_no"), rs.getString("service"),
+                        rs.getString("branch_name"), rs.getString("mr_url"),
+                        rs.getInt("review_rounds"), rs.getLong("updated_at")));
+            }
+        } catch (Exception ex) {
+            log.error("待交付清单查询失败: {}", ex.getMessage());
+        }
+        return out;
+    }
+
+    /**
+     * 待人工接手的一条交付。
+     *
+     * @param mrUrl 为空而 branchName 非空 = MR_FALLBACK(分支已推但 MR 未建成),
+     *              需人工到仓库建 MR —— 这种比已建 MR 的更需要被看见
+     */
+    public record PendingDelivery(String afNo, String service, String branchName,
+                                  String mrUrl, int reviewRounds, long updatedAt) {
+
+        public boolean mrCreated() {
+            return mrUrl != null && !mrUrl.isBlank();
+        }
+    }
+
     /** 全局统计(按指纹去重) */
     public Stats stats() {
         int open = 0, fixing = 0, silent = 0, resolved = 0, ignored = 0, wontfix = 0, exempted = 0, recurred = 0;

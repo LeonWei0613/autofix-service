@@ -1,5 +1,6 @@
 package com.weizy.autofix.patch;
 
+import com.weizy.autofix.card.DeliveryNotifier;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.gitops.GitBranchOperator;
 import com.weizy.autofix.gitops.MrPublisher;
@@ -42,11 +43,13 @@ public class PatchFlow {
     private final FixRecordStore ledger;
     private final PatternCaseStore cases;
     private final ReportWriter reportWriter;
+    private final DeliveryNotifier notifier;
 
     public PatchFlow(AutoFixProperties props, GradingDecider grading, PatchGenerator generator,
                      PatchApplier applier, WorktreeManager worktrees, ReviewPipeline reviewPipeline,
                      GitBranchOperator branches, MrPublisher mrPublisher,
-                     FixRecordStore ledger, PatternCaseStore cases, ReportWriter reportWriter) {
+                     FixRecordStore ledger, PatternCaseStore cases, ReportWriter reportWriter,
+                     DeliveryNotifier notifier) {
         this.props = props;
         this.grading = grading;
         this.generator = generator;
@@ -58,6 +61,7 @@ public class PatchFlow {
         this.ledger = ledger;
         this.cases = cases;
         this.reportWriter = reportWriter;
+        this.notifier = notifier;
     }
 
     /**
@@ -208,6 +212,14 @@ public class PatchFlow {
         recordCase(pattern, afNo, patch, "STABLE", pipelineDryRun);
         String branchName = published.mergeBranch() != null
                 ? published.mergeBranch() : published.fixBranch();
+        // 交付通知: 走到这里说明远端可能已经有了需要人接手的东西(分支/MR)。
+        // **放在 PatchFlow 而不是两个调用方**: ⑥ 是远端产物诞生的唯一地点, 调度轮与
+        // 人工交付两条路都经过这里, 谁也不可能漏推; 回放通道 pipelineDryRun=true 走不到 ⑥,
+        // 天然不会推。是否真推由 DeliveryNotifier 按 outcome 判定(仅 MR_CREATED/MR_FALLBACK)。
+        // 通知异常不影响返回值: 分支/MR 已在远端, outcome 必须如实反映交付结果
+        notifier.notify(new DeliveryNotifier.Delivery(afNo, service, outcome, title, branchName,
+                mrUrl, patch.radius(), review.rounds(), note,
+                reportWriter.reportDir(pipelineDryRun).resolve(afNo + ".md").toString()));
         return new PatchFlowResult(outcome, "SEMI", branchName, mrUrl, review.rounds(), note, patch.radius());
     }
 

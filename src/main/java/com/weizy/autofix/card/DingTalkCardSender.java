@@ -46,6 +46,16 @@ public class DingTalkCardSender {
     }
 
     public boolean send(String markdown) {
+        return send(markdown, "AutoFix 诊断");
+    }
+
+    /**
+     * @param title 钉钉通知栏/会话列表里显示的标题(**不是**正文里的一级标题)。
+     *              为何要可传: 交付卡片如果沿用"AutoFix 诊断"这个标题, 群里看到的通知与
+     *              点进去的内容就不一致, 人会按诊断卡片的心智模型处理它(看完就划走),
+     *              而它实际是"有 MR 等你合"的待办。
+     */
+    public boolean send(String markdown, String title) {
         String webhook = props.getDingtalk().getWebhook();
         if (webhook == null || webhook.isBlank()) {
             log.warn("钉钉 webhook 未配置, 跳过推送(卡片仅落本地报告)");
@@ -55,7 +65,7 @@ public class DingTalkCardSender {
             String url = signUrl(webhook, props.getDingtalk().getSecret());
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("msgtype", "markdown");
-            body.put("markdown", Map.of("title", "AutoFix 诊断", "text", markdown));
+            body.put("markdown", Map.of("title", title, "text", markdown));
 
             HttpRequest req = HttpRequest.newBuilder()
                     .uri(URI.create(url))
