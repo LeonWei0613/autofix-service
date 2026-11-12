@@ -237,6 +237,8 @@ DELIVER 与流水线共用报告路径，`ReportWriter.write` 是覆盖写；而
 | 6 | `unit-test✓` 仍是空过 | 本次四 gate 里的 `unit-test✓` 依旧是「找不到对应测试类 → passWithNote → 渲染成 ✓」，`mvn test` 未被调用。见《【Bug修复】多模块仓库编译门失效与审查归因错位》遗留待办 5。**在 full 模式下这条的可信度问题被放大了**：它现在是 MR 审查证据链的一部分 |
 | 7 | 交付卡片未在真实钉钉上渲染过 | 见 7.4。卡片文本已逐字断言、`fit()` 长度已验，但**钉钉客户端的实际排版效果未确认**（钉钉 markdown 对 `>` 引用嵌套、代码块、加粗的支持与标准 markdown 有差异，而这类差异不报错、只是渲染错乱）。下一次真实交付时必须回看群里那张卡片；若渲染异常，参考 `DingMarkdown` 里已沉淀的约束 |
 | 8 | 交付卡片无频率上限 | 一次只推一张、且只在产生远端产物时推，正常情况下不会刷屏。但若将来把 `max-per-run` 调大且某轮集中产生多个 MR，会连着推多张。可考虑按轮聚合（与日报同机制），但**现阶段不值得做**：白名单内能过红线的样本本来就极少 |
+| 9 | **诊断上下文缺少同 logId 的请求参数**（八章误判的根因；当前性价比最高的一项） | `SlsErrorPuller` 只取 ERROR 那一行，而本次的决定性证据（`RequestFilter:41` 的 `[begin]…requestParam`）在同 logId 的**另一行**，系统从来没看过。修法：诊断前按 logId 在该 logstore 补查一次同请求的 `[begin]` 行，把 requestUri + requestParam 一并喂给 LLM。成本是每条工单多一次 SLS 查询，收益是根因判断从「只看异常」升级到「看得到入参」。本次若有它，不会把空 orderId 判成 patientAge 缺失 |
+| 10 | 治理率的语义应改口径 | 八章证明：一条修在症状上的补丁也能走完全部闭环并被计入 `resolved`。在补上「诊断是否正确」这一层校验之前，`治理率` 只能读作「**闭环走通率**」，不能读作「问题解决率」。日报与对外汇报的用词需同步，否则会高估成效 |
 
 ## 七、交付可见性（2026-11-11 补）
 
@@ -325,7 +327,74 @@ DELIVER 与流水线共用报告路径，`ReportWriter.write` 是覆盖写；而
 4. **为了用掉一个 import 而硬凑了一个测试**（`matcherImportIsUsed`），自查后删除。
    测试的存在理由只能是钉住行为，不能是满足编译器
 
-## 八、附：产物位置
+## 八、首次交付复盘：补丁通过了全部门禁，却没修好那个问题（2026-11-12）
+
+MR 310 合并、台账闭环之后回查生产日志，发现**这条补丁修的是症状，不是根因**。
+这是 autofix 目前最重要的一条反面证据。
+
+### 8.1 事实
+
+原始 ERROR 只有 `logger.error("e -> ", e)` 加堆栈，**不含任何业务参数**，所以报告与台账里
+都查不到 orderId。靠 ERROR 行里的 logId `00044-172.16.1.249_0cb0db6c-…` 回到 SLS，
+在同窗口的 `RequestFilter:41` 里找到了那条请求：
+
+    [begin]requestMethod:GET,requestUri:/doctor/printMedicalRecord,requestParam:{"orderId":[""]}
+
+**orderId 是空字符串**。链路是：
+
+    getMedicalRecordNew("", …) → new MedicalRecordVO()（空对象）
+      → if (isNotBlank(orderId)) { … }   // 空串 → 整块跳过
+      → return 全字段为 null 的空 VO（而不是返回 null）
+    → printPDFSheet 继续组装 data → Integer.parseInt(null) → NumberFormatException
+
+真实根因是**入参为空**，而诊断报告写的是「patientAge 为 null/缺失」——
+把一个请求参数问题判成了数据字段问题。
+
+### 8.2 补丁放行后会发生什么
+
+`medical_record1.ftl` 的 15 处 `${}` 全是裸引用（无 `!` 默认值），`cfg` 只设了
+TemplateLoader 与 DefaultEncoding（无 `classicCompatible`、无 `TemplateExceptionHandler`），
+FreeMarker 默认对 null 引用抛 `InvalidReferenceException`。模板字段顺序是
+`${hospitalName}`(154，恒非空) → `${patientName}`(159，null) → … → `${age}`(169)。
+
+即：给 age 加了 try/catch 之后，流程会在 **159 行**就失败，根本走不到 169 行的 age。
+用户侧仍然打印失败，只是错误码从「参数错误」变成「数据不存在」，
+而异常类型与位置都变了 → **指纹改变 → 同一个问题会被当成新问题重新立单**。
+
+### 8.3 为什么四道门禁全绿却没拦住
+
+| 门禁 | 它实际验的是什么 | 为何没拦住 |
+|---|---|---|
+| compile | 能否编译 | 补丁语法正确，与本问题无关 |
+| security-scan | 有无安全问题 | 无关 |
+| unit-test | 有无对应测试类 | **空过**（无对应测试类，`mvn test` 从未被调用） |
+| diff-checklist | 补丁是否符合诊断的四要素 | 诊断说「patientAge 为 null」，补丁就给 patientAge 加兜底——**两者完全自洽** |
+
+结论：**闸门验的是「补丁是否符合诊断」，不是「诊断是否符合事实」**。
+诊断一旦错了，后面每一道闸门都在为一个错的前提提供背书，而且背得越绿越可信。
+
+### 8.4 处置
+
+- 人工提交 **MR 311**（`merge-fix-20261112` → `b_merge`）修上游：Controller 拦空 orderId、
+  Service 拦空 VO，两处都用 **WARN 而非 ERROR**（SLS 拉取查的是 `" ERROR "`，改 WARN 后
+  这个噪音源从根上消失，不会再反复立单），且 WARN 带上 orderId/organId——
+  原来的 ERROR 零业务参数，正是本次要靠 logId 回 SLS 才能定位的原因
+- MR 310 的年龄加固**保留**（用户 2026-11-12 决定：防御性编程，不影响正常逻辑）。
+  它在这条路径上确实冗余，但万一将来有别的路径让 patientAge 变成脏数据
+  （例如 `getAgeFromBirthDay` 返回 null 时 `String.valueOf` 会得到字符串 `"null"`，
+  parseInt 照样炸），它还能兜住
+- 结构性改进记为遗留待办 9（诊断上下文补请求参数）与 10（治理率改口径）
+
+### 8.5 这条经验对 autofix 的意义
+
+它不是「补丁写错了」，而是**系统在自己的能力边界内每一步都做对了，却得出了一个没用的结果**。
+四 gate 全绿 + PASSED + 人工合并 + 台账 RESOLVED + 治理率首次非零——
+所有指标都在说成功，而线上问题一个都没少。
+
+**指标全绿不等于问题被解决。** 而且本次是靠人工回查 SLS 才发现的——
+系统自己没有任何一个环节会去质疑诊断本身。
+
+## 九、附：产物位置
 
 | 产物 | 路径 |
 |---|---|
@@ -338,3 +407,4 @@ DELIVER 与流水线共用报告路径，`ReportWriter.write` 是覆盖写；而
 | 演练后服务日志 | `logs/autofix-20261110-afterdrill.log` |
 | 交付可见性（七章）验证日志 | `logs/autofix-20261111-deliverycard.log`；日报预览走 `GET /admin/digest/preview`（只渲染不推送） |
 | 相关提交 | 见 `git log`：本次改动（端点 + 双通道 + 标题修复 + 测试）与其前置的 `34b3307`/`c9755f6` |
+| MR 310 后续人工修复 | cloudonlineapi **MR 311**（`merge-fix-20261112` → `b_merge`，修空 orderId 真因）；生产发布分支 `fix/20261112-print-medical-record-blank-orderid`（基于 master，`617ea71`）。取证依据：SLS `prod-xiaolu-logback/cloudonlineapi`，2026-11-09 15:53:00，logId `00044-172.16.1.249_0cb0db6c-2938-4aa0-af12-d99230d01ff6` |
