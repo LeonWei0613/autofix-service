@@ -4,6 +4,9 @@ target/
 .idea/
 *.iml
 .DS_Store
+# AI 编码工具的本地元数据(技能/缓存), 与 .idea/ 同类: 属开发期辅助,
+# 不是本工程的运行时组成部分。入库会让人误以为本工程依赖该工具才能跑
+.qoder/
 
 # 本地私密配置(密钥), 禁止入库
 src/main/resources/application-local.yml
