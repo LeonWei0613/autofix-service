@@ -65,10 +65,21 @@ public class FixRecordStore {
         }
     }
 
-    /** 全局统计(按指纹当前状态去重后计数) */
+    /**
+     * 全局统计(按指纹当前状态去重后计数)。
+     *
+     * resolvedTickets 是**工单口径**的例外: 按行计数、不按指纹去重。
+     * 原因(2026-11-16, 《优化》待办 8): currentSnapshot 每指纹只取 MAX(rowid),
+     * 同指纹新立的重复单会把已 RESOLVED 的旧行遮蔽——AF-20261109-335(rowid 130,
+     * RESOLVED, MR 310 已合并)被 11-12 新立的 AF-20261112-028(rowid 160, SILENT)遮住,
+     * 导致 resolved 与 resolveRate 恒显 0, 对外汇报系统性低估成效。
+     * 两个口径并存、各说各话: resolved 回答"现在有多少问题处于已解决状态",
+     * resolvedTickets 回答"累计有多少张工单走完过闭环"。
+     */
     public record Stats(int open, int fixing, int silent, int resolved,
                         int ignored, int wontfix, int exempted, int recurred, int archived,
-                        int transientCount, int validBugs, int falsePositives, long totalHits) {
+                        int transientCount, int validBugs, int falsePositives, long totalHits,
+                        int resolvedTickets) {
 
         public int unresolved() {
             return open + fixing + recurred;
@@ -671,7 +682,24 @@ public class FixRecordStore {
             }
         }
         return new Stats(open, fixing, silent, resolved, ignored, wontfix, exempted, recurred,
-                archived, transientCount, valid, fp, hits);
+                archived, transientCount, valid, fp, hits, countResolvedTickets());
+    }
+
+    /**
+     * 工单口径的闭环数: 按行计、不按指纹去重, 故不受 currentSnapshot 的 MAX(rowid) 遮蔽。
+     * 查询失败返回 0 而不是抛: 统计是观测性数据, 不该因为一次计数失败把整个 stats 端点拖垮。
+     */
+    private int countResolvedTickets() {
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(
+                "SELECT COUNT(*) FROM fix_record WHERE resolve_status = ?")) {
+            ps.setString(1, ResolveStatus.RESOLVED.name());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt(1) : 0;
+            }
+        } catch (Exception ex) {
+            log.error("闭环工单计数失败: {}", ex.getMessage());
+            return 0;
+        }
     }
 
     private FixRecord read(ResultSet rs) throws Exception {

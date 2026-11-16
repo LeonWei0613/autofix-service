@@ -112,7 +112,11 @@ public class DigestService {
                 .append("(其中复发 ").append(stats.recurred()).append(')')
                 .append(" | **处理中** ").append(stats.fixing())
                 .append(" | **待确认已解决** ").append(stats.silent()).append(BR);
+        // 已解决给两个数: 指纹口径会被同指纹新立的重复单遮蔽(已 RESOLVED 的旧行
+        // 被 MAX(rowid) 的新行盖住, 实测治理率因此恒显 0%), 工单口径不会。
+        // 只印一个 0 会让群里以为系统从没修好过任何东西。
         sb.append("**已解决** ").append(stats.resolved())
+                .append(" 个指纹(累计闭环 ").append(stats.resolvedTickets()).append(" 张工单)")
                 .append(" | **误报** ").append(stats.ignored())
                 .append(" | **不修** ").append(stats.wontfix())
                 .append(" | **豁免** ").append(stats.exempted()).append(BR);
