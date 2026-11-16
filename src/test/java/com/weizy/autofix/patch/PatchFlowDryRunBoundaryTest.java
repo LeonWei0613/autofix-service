@@ -60,6 +60,8 @@ class PatchFlowDryRunBoundaryTest {
     private final PatternCaseStore cases = mock(PatternCaseStore.class);
     private final ReportWriter reportWriter = mock(ReportWriter.class);
     private final DeliveryNotifier notifier = mock(DeliveryNotifier.class);
+    // 不 stub: 默认的 empty/null 等价于"没重试过", 不影响本类钉的 dry-run 边界
+    private final PatchFormatFixer formatFixer = mock(PatchFormatFixer.class);
 
     private PatchFlow flow;
 
@@ -79,7 +81,7 @@ class PatchFlowDryRunBoundaryTest {
         when(reviewPipeline.review(any(), anyInt(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
                 ReviewPipeline.ReviewStatus.PASSED, 2, List.of("compile✓"), DIFF, null));
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
-                branches, mrPublisher, ledger, cases, reportWriter, notifier);
+                branches, mrPublisher, ledger, cases, reportWriter, notifier, formatFixer);
     }
 
     private LlmDiagnosis diagnosis() {

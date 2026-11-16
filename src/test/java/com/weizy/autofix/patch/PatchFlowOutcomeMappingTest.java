@@ -68,6 +68,9 @@ class PatchFlowOutcomeMappingTest {
     private final PatternCaseStore cases = mock(PatternCaseStore.class);
     private final ReportWriter reportWriter = mock(ReportWriter.class);
     private final DeliveryNotifier notifier = mock(DeliveryNotifier.class);
+    // 不 stub: Mockito 对 Optional 返回类型默认给 empty、对 String 给 null,
+    // 恰好等价于"没重试过", 于是本类原有的 ABORTED 断言逐字保持成立
+    private final PatchFormatFixer formatFixer = mock(PatchFormatFixer.class);
 
     private PatchFlow flow;
 
@@ -82,7 +85,7 @@ class PatchFlowOutcomeMappingTest {
         when(worktrees.ensure(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
         when(applier.apply(any(), anyString())).thenReturn(null);
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
-                branches, mrPublisher, ledger, cases, reportWriter, notifier);
+                branches, mrPublisher, ledger, cases, reportWriter, notifier, formatFixer);
     }
 
     private void stubReview(ReviewPipeline.ReviewStatus status, String reason) {
@@ -102,6 +105,49 @@ class PatchFlowOutcomeMappingTest {
         // lineVerified 传 true: 本文件考的是"审查未过时 outcome 怎么映射", 审查结果已被桩定,
         // 客观闸的判定另在 ReviewPipelineTest 里钉
         return flow.run("AF-T", "svc", REPO, DIFF, Optional.of(PATTERN), diagnosis(), true, false);
+    }
+
+    // ==================== ⓪ corrupt patch 的格式重试接线 ====================
+
+    /**
+     * 生成预校验失败且原因是 corrupt patch 时, 必须先问一次 PatchFormatFixer;
+     * 救回来就继续走 ③④(而不是直接返回), 救不回才是 ABORTED。
+     */
+    @Test
+    void corruptPatchGetsOneFormatRetryAndContinuesWhenRescued() {
+        when(generator.generate(any(), any())).thenReturn(Optional.empty());
+        when(generator.lastAbortReason())
+                .thenReturn("git apply --check 预校验失败: error: corrupt patch at line 13");
+        when(formatFixer.tryFix(any(), any(), anyString())).thenReturn(Optional.of(
+                new PatchGenerator.GeneratedPatch(DIFF, List.of("Foo.java"), 1)));
+        when(formatFixer.lastAttemptNote()).thenReturn("格式修复第 1 次成功(git apply --check 已通过)");
+        stubReview(ReviewPipeline.ReviewStatus.PASSED, null);
+
+        PatchFlow.PatchFlowResult r = run();
+
+        verify(formatFixer).tryFix(any(), any(), anyString());
+        assertEquals("PATCHED", r.outcome(), "救回来后必须继续走完审查, 而不是停在生成阶段");
+        verify(reviewPipeline).review(any(), anyInt(), anyInt());
+    }
+
+    /**
+     * 原始报错必须在调 tryFix **之前**存下来: generator.lastAbortReason() 是共享可变字段,
+     * tryFix 内部重跑 generate 会把它覆盖成"重试后的报错"。直接读就会丢掉原始病因,
+     * 而原始病因是判断"该不该继续治模型的格式能力"的唯一依据。
+     */
+    @Test
+    void abortNotePreservesOriginalReasonAndMentionsTheRetry() {
+        when(generator.generate(any(), any())).thenReturn(Optional.empty());
+        when(generator.lastAbortReason()).thenReturn("原始 corrupt 报错");
+        when(formatFixer.tryFix(any(), any(), anyString())).thenReturn(Optional.empty());
+        when(formatFixer.lastAttemptNote()).thenReturn("格式修复第 1 次仍未通过: 仍是 corrupt");
+
+        PatchFlow.PatchFlowResult r = run();
+
+        assertEquals("ABORTED", r.outcome());
+        assertTrue(r.note().contains("原始 corrupt 报错"), "note 要带上调用 tryFix 之前存下的原因");
+        assertTrue(r.note().contains("格式修复"), "要说出重试过且没救回, 否则人以为根本没试");
+        verify(reviewPipeline, never()).review(any(), anyInt(), anyInt());
     }
 
     // ==================== ① 死三元修复: 三种未过状态各有各的 outcome ====================

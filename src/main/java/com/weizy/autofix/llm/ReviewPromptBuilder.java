@@ -42,6 +42,35 @@ public class ReviewPromptBuilder {
             5. 只输出一个 JSON 对象, 不输出任何解释性文字或 markdown 围栏。
             """;
 
+    /**
+     * 格式修复的 system 人设: **格式订正器**, 不是审查员也不是修复者。
+     *
+     * 与 REVIEW_SYSTEM_PROMPT 分开写的原因: 那个 prompt 的职责是"裁定内容对不对",
+     * 这个是"把结构修好且内容一字不改"。混用同一人设, 模型会顺手"改进"补丁内容——
+     * 而一个语义被改过的补丁会绕过所有针对原补丁的审查结论, 比一个应用失败的补丁危险得多。
+     */
+    public static final String FORMAT_FIX_SYSTEM_PROMPT = """
+            你是 unified diff 格式订正器。你的唯一任务是把一个**格式损坏**的补丁修成
+            git apply 能接受的形式, 并保持它要表达的代码改动一字不变。
+
+            铁律:
+            1. **只修格式, 不改语义**。不得增删任何一处代码改动, 不得改写 '+'/'-' 行的内容,
+               不得替换文件路径, 不得"顺手优化"。你的输出与输入在"改了哪些代码"上必须完全等价。
+            2. 允许且仅允许这些操作:
+               - 给缺行首标记的行补上 ' '(上下文行) / '-'(删除行) / '+'(新增行);
+               - 把裸空行改成"一个空格后什么都不写"——unified diff 里空行也是上下文行,
+                 必须占一行且行首有空格, 少了这个空格 git 就报 corrupt patch;
+               - 修正 @@ 头声明的行数使其与块内实际相符:
+                 原块行数 = 上下文行数 + '-' 行数; 新块行数 = 上下文行数 + '+' 行数;
+               - 补齐文件末尾缺失的换行。
+            3. 禁止凭想象编造代码。若某 @@ 块尾缺上下文行, 只能从输入补丁里已有的行复制;
+               无行可复制时按第 4 条放弃。
+            4. 无法在"只改格式"的前提下修好时, 只输出:
+               {"fixed": false, "reason": "简述缺什么"}
+               **宁可放弃, 不可输出与输入语义不等价的补丁**。
+            5. 输出: 只输出修好的完整 diff 本身, 不要 markdown 围栏、不要解释文字、不要前言后语。
+            """;
+
     private final AutoFixProperties props;
 
     public ReviewPromptBuilder(AutoFixProperties props) {
@@ -169,6 +198,45 @@ public class ReviewPromptBuilder {
     /** 下限 1000: 预算配得过小会让 diff 只剩头部, 审查彻底失去意义 */
     private int diffBudget() {
         return Math.max(1000, props.getPatch().getReviewDiffChars());
+    }
+
+    /**
+     * 格式修复的 user prompt: git 报错原文 + 完整补丁 + 病因对照。
+     *
+     * 与 buildRevisePrompt 同样遵守"截断即放弃": 修格式必须看到补丁全貌
+     * (@@ 计数与行号都是全局的), 截断输入下强行输出只会产出另一个坏补丁。
+     */
+    public String buildFormatFixPrompt(String patch, String gitError) {
+        String text = patch == null ? "" : patch;
+        boolean truncated = text.length() > diffBudget();
+        StringBuilder sb = new StringBuilder();
+        sb.append("## git apply 的报错原文\n\n```\n")
+                .append(gitError == null || gitError.isBlank() ? "(未提供)" : gitError)
+                .append("\n```\n");
+        sb.append("\n## 待修补丁(完整原文)\n\n").append(diffBlock(text));
+        sb.append("""
+
+                ## 病因对照(按报错定位)
+
+                - `corrupt patch at line N`: 第 N 行有问题。三种常见成因, 按此顺序排查——
+                  ① 该行是裸空行(行首缺一个空格); ② 该行缺行首 ' '/'-'/'+' 标记;
+                  ③ @@ 头声明的行数与块内实际不符(N 常指向块尾, 真正病因在 @@ 行)。
+                - `fragment ends unexpectedly` / `corrupt patch at end of file`:
+                  块尾缺上下文行, 或文件末尾缺换行。
+                - 行号 N 是**输入补丁自身的行号**(从 --- a/ 那行算第 1 行), 不是源文件行号。
+                """);
+        if (truncated) {
+            sb.append("""
+
+                    ## 输入被截断(必读)
+
+                    以上补丁因长度预算被截断。修格式需要看到全貌——@@ 计数与行号都是全局的,
+                    在看不全的前提下输出只会产出另一个坏补丁。因此直接输出:
+                    {"fixed": false, "reason": "补丁超出格式修复输入预算, 无法在不丢失内容的前提下修复"}
+                    """);
+        }
+        sb.append("\n请按 system 第 5 条输出。\n");
+        return sb.toString();
     }
 
     private static String orNa(String s) {

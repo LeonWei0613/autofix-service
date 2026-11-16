@@ -19,6 +19,13 @@ public enum LlmStage {
     /** 补丁修订(ReviewPipeline 修订轮, 输入含完整原 diff) */
     REVISE("修订"),
 
+    /**
+     * 补丁格式修复(PatchFormatFixer): 只订正 unified diff 的结构, 不改修复语义。
+     * 单独一个 stage 而不并入 REVISE: 两者的 token 消耗与失败含义完全不同,
+     * 混在一起就无法从计量里看出"模型连 diff 格式都写不对"这类信号。
+     */
+    FORMAT_FIX("格式修复"),
+
     /** 链路自检(/test/llm, 极短 prompt, 不计入任务) */
     PING("自检");
 

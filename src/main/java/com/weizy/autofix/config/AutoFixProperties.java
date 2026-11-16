@@ -421,6 +421,12 @@ public class AutoFixProperties {
         private String gitAuthorEmail = "autofix@xiaoluyy.local";
         /** 只对这些 logstore 工程启用补丁链路(干跑灰度用); 空=全部 */
         private List<String> includeServices = new ArrayList<>();
+        /**
+         * corrupt patch 的格式重试次数(PatchFormatFixer)。
+         * 0 = 关掉, 恢复"生成预校验失败即 ABORTED"的原行为(回滚开关)。
+         * 默认 1: 格式订正是确定性任务, 一次不成就说明模型能力不足, 多轮只是烧 token。
+         */
+        private int formatFixAttempts = 1;
         /** 补丁链路各步命令超时(秒) */
         private int compileTimeoutSeconds = 300;
         private int testTimeoutSeconds = 600;

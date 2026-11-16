@@ -326,6 +326,11 @@ autofix:
     # include-services: cloudonlineapi
     # 每轮最多跑几条补丁链路: mvn compile 分钟级, 不限额会拖死整轮拉取
     max-per-run: 1
+    # corrupt patch(补丁自身结构损坏)的格式重试次数。只认 corrupt: 它是格式错而与
+    # 修复内容的对错无关; 其余失败(没产出 patch/不像 diff/基线分叉)重试无意义。
+    # 0 = 关掉, 恢复"预校验失败即 ABORTED"的原行为。2026-11-16 实测: 一条诊断已确证真因、
+    # 置信度 high 的补丁, 因为 line 13 是个没行首空格的空行而整条作废。
+    format-fix-attempts: 1
     # 审查轮数上限(方案决策 4: 成本护栏, 只兜底防失控, 不该成为常态出口)
     max-review-rounds: 5
     # 通过所需的最少连续全绿轮数。1=单轮通过: 4 个 gate 里 compile/unit-test/security-scan

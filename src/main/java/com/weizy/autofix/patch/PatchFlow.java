@@ -44,12 +44,13 @@ public class PatchFlow {
     private final PatternCaseStore cases;
     private final ReportWriter reportWriter;
     private final DeliveryNotifier notifier;
+    private final PatchFormatFixer formatFixer;
 
     public PatchFlow(AutoFixProperties props, GradingDecider grading, PatchGenerator generator,
                      PatchApplier applier, WorktreeManager worktrees, ReviewPipeline reviewPipeline,
                      GitBranchOperator branches, MrPublisher mrPublisher,
                      FixRecordStore ledger, PatternCaseStore cases, ReportWriter reportWriter,
-                     DeliveryNotifier notifier) {
+                     DeliveryNotifier notifier, PatchFormatFixer formatFixer) {
         this.props = props;
         this.grading = grading;
         this.generator = generator;
@@ -62,6 +63,7 @@ public class PatchFlow {
         this.cases = cases;
         this.reportWriter = reportWriter;
         this.notifier = notifier;
+        this.formatFixer = formatFixer;
     }
 
     /**
@@ -120,12 +122,29 @@ public class PatchFlow {
             return done("REDLINE", String.join("; ", grade.reasons()));
         }
 
-        // ② 生成与预校验(失败即 ABORTED, 不重试——防 LLM 硬凑)
+        // ② 生成与预校验。失败先分两类:
+        //    corrupt patch(补丁自身结构损坏) → 给一次格式重试(PatchFormatFixer);
+        //    其余(没产出 patch / 不像 diff / 基线分叉) → 直接 ABORTED, 重试无意义。
+        //    原注释"不重试——防 LLM 硬凑"的顾虑仍然成立, 但改由三道既有机制承担而不是
+        //    靠"不重试": 重试产物重过 git apply --check、修好后仍要过 ④ 四 gate、
+        //    prompt 是独立的"格式订正器"人设(明令只修格式不改语义)。详见 PatchFormatFixer。
         Optional<PatchGenerator.GeneratedPatch> generated = generator.generate(repoPath, rawPatch);
         if (generated.isEmpty()) {
-            appendReport(afNo, pipelineDryRun, renderSection("补丁链路: 生成终止(ABORTED)",
-                    List.of(generator.lastAbortReason()), List.of()));
-            return done("ABORTED", generator.lastAbortReason());
+            // 先存原始原因: tryFix 内部会重跑 generate, 而 lastAbortReason 是共享可变字段会被覆盖
+            String originalReason = generator.lastAbortReason();
+            generated = formatFixer.tryFix(repoPath, rawPatch, originalReason);
+            String fixNote = formatFixer.lastAttemptNote();
+            if (generated.isEmpty()) {
+                appendReport(afNo, pipelineDryRun, renderSection("补丁链路: 生成终止(ABORTED)",
+                        fixNote == null ? List.of(originalReason)
+                                : List.of(originalReason, "已尝试格式修复但未救回 —— " + fixNote),
+                        List.of()));
+                return done("ABORTED", fixNote == null ? originalReason : originalReason + " | " + fixNote);
+            }
+            // 救回了也要在报告里留痕: 人要能看出这个补丁是"修过格式"的,
+            // 否则模型的格式能力问题会被静默掩盖, 永远没人去治
+            appendReport(afNo, pipelineDryRun, renderSection("补丁格式修复(已救回)",
+                    List.of(fixNote == null ? "(无说明)" : fixNote), List.of()));
         }
         PatchGenerator.GeneratedPatch patch = generated.get();
 

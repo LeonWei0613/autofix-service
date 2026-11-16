@@ -157,6 +157,41 @@ public class LlmClient {
         }
     }
 
+    /**
+     * 补丁格式修复(PatchFormatFixer 消费): 只修 unified diff 的**结构**, 不改修复语义。
+     *
+     * 与 revisePatch 的区别很关键: revisePatch 是"审查发现内容有问题, 让模型改内容",
+     * 那里模型有动机为了过 gate 而弱化修复(即"硬凑"); 本方法的输入是一个
+     * **内容可能完全正确、只是格式坏了**的补丁(git 报 corrupt patch), 任务是机械的
+     * 格式订正(补行首标记/空行补空格/修正 @@ 行数), 不涉及内容取舍。
+     *
+     * LLM 明确放弃(fixed:false)或调用失败返回 empty —— 调用方按原样 ABORTED, 不硬凑。
+     */
+    public Optional<String> fixPatchFormat(String patch, String gitError) {
+        String key = props.getLlm().getApiKey();
+        if (key == null || key.isBlank()) {
+            return Optional.empty();
+        }
+        if (patch == null || patch.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            String content = chat(LlmStage.FORMAT_FIX, ReviewPromptBuilder.FORMAT_FIX_SYSTEM_PROMPT,
+                    reviewPromptBuilder.buildFormatFixPrompt(patch, gitError));
+            String s = content.trim();
+            // LLM 放弃修复: 返回 {"fixed": false, "reason": ...}
+            if (s.startsWith("{") && s.contains("\"fixed\"")) {
+                JsonNode node = mapper.readTree(s.substring(s.indexOf('{'), s.lastIndexOf('}') + 1));
+                log.info("LLM 放弃格式修复: {}", node.path("reason").asText("(未说明)"));
+                return Optional.empty();
+            }
+            return Optional.of(s);
+        } catch (Exception ex) {
+            log.error("补丁格式修复 LLM 调用失败: {}", ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
     private Optional<LlmReview> parseReview(String content) throws Exception {
         String s = content.trim();
         int l = s.indexOf('{');
