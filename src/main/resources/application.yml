@@ -92,6 +92,27 @@ autofix:
     #   dgate_exec_sql(能执行 SQL)、extract_video_frames / describe_image_attachment(与诊断无关)。
     # 一旦让 LLM 自主决定调哪个工具, 这个白名单就是唯一挡住副作用的闸门。
     allowed-tools: sls_search,search_knowledge,search_code,read_source_file,read_code
+    # ---- 按 logId 反查同请求上下文(诊断输入增强) ----
+    # 为何要做: ERROR 行只有异常与堆栈, 没有触发它的入参, 而根因常在入参里。
+    # 实测效果(AF-20261109-335 对照回放, 同一模型 deepseek-v4.1-flash):
+    #   关: 根因="parseInt(patientAge) 收到 null(订单查不到→空 VO, **或**年龄字段缺失)"
+    #        ——两种可能并列, 置信度 medium, 修复落在 DoctorBizServiceImpl 深处
+    #   开: 根因="入口未校验 orderId 为空串" + 完整因果链, 置信度 high,
+    #        修复落在 DoctorController 入口层(与人工排查得出的 MR 311 同一层)
+    # 成本: 每条**有 logId** 的工单多一次调用, 实测 166~420ms(相对 LLM 诊断的几十秒可忽)。
+    request-context:
+      # 单独开关: 关掉它不影响 MCP 其他用法(如人工 probe 排障)
+      enabled: true
+      # 时间窗以 ERROR 自身时间戳为锚: [begin] 在其之前秒级, [end] 在其之后
+      window-before-seconds: 300
+      window-after-seconds: 60
+      # 一次请求的日志行实测可达 20+, 这个值小了会静默丢掉 [begin] 行(它是最早的一条)
+      max-lines: 40
+      # 时间线超出时按优先级裁剪: 首行([begin]) 与 末行([end]) > ERROR/WARN > 其余按时间序
+      timeline-max-lines: 15
+      timeline-line-max-chars: 160
+      # 入参单独限额: 不受 timeline-line-max-chars 影响(曾因先截断再提取把入参尾部切掉)
+      param-max-chars: 600
 
   # ============ 环境过滤与脱敏 ============
   env:
@@ -150,7 +171,7 @@ autofix:
   llm:
     base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
     api-key: ${AUTOFIX_LLM_KEY:}
-    model: qwen3.8-2.4t-a95b
+    model: deepseek-v4.1-flash
     # qwen3.8-2.4t-a95b 额度没了之后用deepseek-v4.1-flash 、kimi-k3.1-pro
     # 120 -> 300: patch 字段从"建议文本"改成 unified diff 后输出体量翻倍,
     # 实测 120s 会整条 request timed out(超时 = 诊断为空 = 补丁链路无从起跑, 比 ABORTED 更糟)

@@ -109,34 +109,61 @@ public class LingluMcpClient {
     }
 
     /**
-     * 查生产日志(sls_search 的定型封装)。参数名与 linglu 的 schema 对齐,
-     * 调用方不必知道 MCP 细节。
+     * 查生产日志(sls_search)。参数名与 linglu 的 schema 对齐, 调用方不必知道 MCP 细节。
      *
-     * @param logstore 服务名, 如 cloudonlineapi(写错 linglu 会返回完整列表)
-     * @param query    SLS 查询语句; 多词空格为 AND, 短语精确匹配需自带双引号
-     * @param fromTime 起始: unix 秒 / "2026-11-09 00:00:00" / -90m|-2h|-3d
-     * @param toTime   结束, 同上; 传 null 用 linglu 默认(now)
-     * @param line     返回条数(linglu 上限 500)
+     * 用 {@link SlsQuery} 而不是平铺参数: 完整形式有 7 个参数, 其中 oldestFirst 与 full
+     * 是相邻的两个 boolean——平铺时传反不会报错, 只会得到一份默默错了的结果。
      */
-    public Optional<String> slsSearch(String logstore, String query, String fromTime, String toTime, int line) {
-        if (logstore == null || logstore.isBlank()) {
+    public Optional<String> slsSearch(SlsQuery q) {
+        if (q == null || q.logstore() == null || q.logstore().isBlank()) {
             return Optional.empty();
         }
         Map<String, Object> args = new LinkedHashMap<>();
-        args.put("logstore", logstore.trim());
-        if (query != null && !query.isBlank()) {
-            args.put("query", query);
+        args.put("logstore", q.logstore().trim());
+        if (notBlank(q.query())) {
+            args.put("query", q.query());
         }
-        if (fromTime != null && !fromTime.isBlank()) {
-            args.put("from_time", fromTime);
+        if (notBlank(q.fromTime())) {
+            args.put("from_time", q.fromTime());
         }
-        if (toTime != null && !toTime.isBlank()) {
-            args.put("to_time", toTime);
+        if (notBlank(q.toTime())) {
+            args.put("to_time", q.toTime());
         }
-        if (line > 0) {
-            args.put("line", line);
+        if (q.line() > 0) {
+            args.put("line", q.line());
+        }
+        // 只在 true 时传: linglu 的默认就是 false, 传一堆 false 只会让请求体噪声变大
+        if (q.oldestFirst()) {
+            args.put("oldest_first", true);
+        }
+        if (q.full()) {
+            args.put("full", true);
         }
         return callTool("sls_search", args);
+    }
+
+    private static boolean notBlank(String s) {
+        return s != null && !s.isBlank();
+    }
+
+    /**
+     * sls_search 参数。字段名对齐 linglu 的 schema。
+     *
+     * 实测结论(2026-11-16, 有已知答案的对照实验):
+     * • logId 要用**完整裸串**查——它整体是一个 token, 只查 uuid 段 0 命中;
+     *   写 logId:xxx 会被 SLS 拒(key (logId) is not config as key value config)
+     * • 反查同请求上下文必须 oldestFirst=true: [begin] 行是整条请求**最早**的一条,
+     *   而 linglu 默认最新在前。最初用 line=3 只拿到 [end]/upload success 三行,
+     *   差点误判成"按 logId 搜不到 [begin]"——实际是被返回窗口切掉了
+     * • line 要够大(一次请求的日志行可达 20+), 否则拿不全时间线
+     */
+    public record SlsQuery(String logstore, String query, String fromTime, String toTime,
+                           int line, boolean oldestFirst, boolean full) {
+
+        /** 时间线形态: 正序 + 不截断。反查同请求上下文专用([begin] 在最早, 入参不能被截) */
+        public static SlsQuery timeline(String logstore, String query, String from, String to, int line) {
+            return new SlsQuery(logstore, query, from, to, line, true, true);
+        }
     }
 
     /** 服务端实际暴露的工具名(健康检查用); 未启用或失败时返回 empty */

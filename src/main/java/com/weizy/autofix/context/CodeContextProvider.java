@@ -43,12 +43,15 @@ public class CodeContextProvider {
 
     private final AutoFixProperties props;
     private final DgateMetaClient dgateMetaClient;
+    private final RequestContextFetcher requestContextFetcher;
     /** "repoPath|ref" -> git 索引文件清单(空清单也缓存, 避免重复起进程) */
     private final Map<String, List<String>> treeCache = new ConcurrentHashMap<>();
 
-    public CodeContextProvider(AutoFixProperties props, DgateMetaClient dgateMetaClient) {
+    public CodeContextProvider(AutoFixProperties props, DgateMetaClient dgateMetaClient,
+                               RequestContextFetcher requestContextFetcher) {
         this.props = props;
         this.dgateMetaClient = dgateMetaClient;
+        this.requestContextFetcher = requestContextFetcher;
     }
 
     public CodeContext build(FingerprintAggregator.AggregatedError agg) {
@@ -99,6 +102,11 @@ public class CodeContextProvider {
             }
             b.tableMetas(metas);
         }
+
+        // HTTP 入口错误: 按 logId 反查同请求上下文(入参 + 执行时间线)。
+        // 与上面的 dgate 元数据同一模式: 查到就加一块证据, 查不到就整块不出现。
+        // 无 logId(定时任务/MQ/线程池)时 fetch 内部直接返回 empty, 行为与接入前一致。
+        requestContextFetcher.fetch(e).ifPresent(b::requestContext);
         return b.build();
     }
 

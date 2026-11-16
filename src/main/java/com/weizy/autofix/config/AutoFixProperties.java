@@ -280,6 +280,9 @@ public class AutoFixProperties {
          */
         private List<String> allowedTools = new ArrayList<>();
 
+        /** 按 logId 反查同请求上下文的参数(诊断输入增强) */
+        private RequestContext requestContext = new RequestContext();
+
         /** 开关开着且令牌非空才可用; 二者缺一律视为未接入(调用方应静默降级) */
         public boolean usable() {
             return enabled && token != null && !token.isBlank();
@@ -296,6 +299,37 @@ public class AutoFixProperties {
                 }
             }
             return false;
+        }
+
+        /**
+         * 按 logId 反查同请求上下文的参数。
+         *
+         * 为何要独立开关(而不是只看 mcp.enabled): 这一步会给**每条有 logId 的工单**加一次
+         * 外部调用, 而诊断预算本就是瓶颈(实测出现过"4 个指纹因预算用尽被顺延")。
+         * 单独一个开关能关掉这一步而保留 MCP 其他用法(如人工 probe 排障)。
+         */
+        @Data
+        public static class RequestContext {
+            private boolean enabled = true;
+            /**
+             * 时间窗: ERROR 之前多少秒。[begin] 与 ERROR 属同一次请求, 通常只差秒级,
+             * 留 5 分钟余量是容忍慢接口与队列等待。窗太窄会漏掉 [begin], 太宽则召回无关行。
+             */
+            private int windowBeforeSeconds = 300;
+            /** 时间窗: ERROR 之后多少秒。留给 [end] 行(含耗时)与异常后的收尾日志 */
+            private int windowAfterSeconds = 60;
+            /**
+             * 拉多少行。实测一次请求可达 20+ 行(含 OSS 上传等子步骤), 给到 40 留余量。
+             * 注意: linglu 返回的"共 N 条"是**实际返回条数**而不是总命中数,
+             * 这个值小了会静默丢掉 [begin] 行(它是最早的一条, 而默认最新在前)。
+             */
+            private int maxLines = 40;
+            /** 时间线保留行数上限。超出时按优先级裁剪(首尾 > ERROR/WARN > 其余按时间序) */
+            private int timelineMaxLines = 15;
+            /** 时间线每行消息的最大长度。15 行 * 160 字 ≈ 2.4K, 不至于把 prompt 撑爆 */
+            private int timelineLineMaxChars = 160;
+            /** requestParam 最大长度: 有的接口入参是整个大 JSON, 不裁会单独吃掉几千字符 */
+            private int paramMaxChars = 600;
         }
     }
 

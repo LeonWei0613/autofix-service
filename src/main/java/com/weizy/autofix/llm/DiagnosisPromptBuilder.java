@@ -92,6 +92,19 @@ public class DiagnosisPromptBuilder {
                           metrics.record("order.submit", System.currentTimeMillis() - start);
                           eventPublisher.publishEvent(new OrderSubmittedEvent(order.getId()));
                       }
+
+            8. 请求上下文使用规范: 输入包含"同请求上下文"块时, 该块是按 logId 反查到的
+               **同一次请求的真实生产日志**, 证据级别高于你对代码的推测:
+               - **先看入参再看代码**: 若入参本身非法(空串、空数组、null、明显格式错),
+                 根因应定为"入口未校验入参", 修复必须加在**入口层**(Controller 参数校验
+                 或服务方法开头), 而不是在异常抛出的深处补判空——深处判空只消掉这一处症状,
+                 同一个非法入参换条调用路径照样在别处炸;
+               - 入参形如 {"x":[""]} 或 {"x":[]} 时, 那个空值**本身就是事实**,
+                 不要当成"日志没记全"而忽略它;
+               - 时间线用于区分"数据不存在"(根本没进到处理逻辑)与"处理中途失败"
+                 (进到了但某步出错), 两者的修复位置完全不同;
+               - 入参合法时才继续按代码逻辑找根因;
+               - 块内标注"节选"时, **未列出的行不等于未执行**, 不要据此断言某段代码没跑。
             """;
 
     public String buildUserPrompt(FingerprintAggregator.AggregatedError agg, CodeContext ctx,
@@ -122,6 +135,41 @@ public class DiagnosisPromptBuilder {
             sb.append("(无业务帧)\n");
         } else {
             agg.callChain().forEach(f -> sb.append("- ").append(f).append('\n'));
+        }
+
+        // 请求上下文注入: 按 logId 反查到的同一次请求的入参与执行时间线。
+        // 放在堆栈帧之后、历史模式/SQL/代码之前: 它属于证据层, 要让模型先建立
+        // "这次请求到底传了什么"的事实, 再去看代码推测为什么出错。
+        CodeContext.RequestContext rc = ctx.getRequestContext();
+        if (rc != null) {
+            sb.append("\n## 同请求上下文(按 logId 反查的生产日志, 与本次 ERROR 属同一次请求)\n");
+            if (rc.getRequestMethod() != null || rc.getRequestUri() != null) {
+                sb.append("- 请求: ");
+                if (rc.getRequestMethod() != null) {
+                    sb.append(rc.getRequestMethod()).append(' ');
+                }
+                sb.append(rc.getRequestUri() == null ? "(未提取到 URI)" : rc.getRequestUri()).append('\n');
+            }
+            // "没提取到"与"提取到空值"必须分开说: 后者({"orderId":[""]})往往就是根因,
+            // 前者只是日志里没这一段。混为一谈会让模型把"未知"当成"空"或反过来
+            if (rc.getRequestParam() != null) {
+                sb.append("- 实际入参: ").append(rc.getRequestParam()).append('\n');
+            } else {
+                sb.append("- 实际入参: (该请求日志中未提取到, **不代表入参为空**)\n");
+            }
+            List<String> tl = nullSafe(rc.getTimeline());
+            if (!tl.isEmpty()) {
+                sb.append("- 执行时间线: 共 ").append(rc.getTotalLines()).append(" 行, 下列 ")
+                        .append(tl.size()).append(" 行");
+                if (rc.isTruncated()) {
+                    sb.append("(节选, 未列出的行不等于未执行)");
+                }
+                sb.append('\n');
+                for (String l : tl) {
+                    sb.append("    ").append(l).append('\n');
+                }
+            }
+            sb.append("- 用法: 入参非法时根因定在入口未校验, 修复加在入口层(system 第 8 条)\n");
         }
 
         // 模式命中注入: 历史结论供验证(不供照抄), 能把"从零推理"收敛为"验证已知假设",

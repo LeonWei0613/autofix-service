@@ -131,9 +131,28 @@ class LingluMcpClientTest {
     @Test
     void slsSearchRejectsBlankLogstoreWithoutConnecting() {
         LingluMcpClient c = new LingluMcpClient(configured());
-        assertEquals(Optional.empty(), c.slsSearch(null, "*", "-1h", null, 10));
-        assertEquals(Optional.empty(), c.slsSearch("  ", "*", "-1h", null, 10));
+        assertEquals(Optional.empty(),
+                c.slsSearch(new LingluMcpClient.SlsQuery(null, "*", "-1h", null, 10, false, false)));
+        assertEquals(Optional.empty(),
+                c.slsSearch(new LingluMcpClient.SlsQuery("  ", "*", "-1h", null, 10, false, false)));
+        assertEquals(Optional.empty(), c.slsSearch(null), "null query 对象不能抛 NPE");
         assertFalse(c.circuitOpen(), "logstore 为空时应在参数校验阶段就返回, 不该发起连接");
+    }
+
+    /**
+     * timeline 工厂必须把 oldestFirst 与 full 同时置 true。
+     * 这是 2026-11-16 实测踩出来的: [begin] 行是整条请求最早的一条, 而 linglu 默认最新在前,
+     * 不置 oldestFirst 就只能拿到 [end] 那几行, 看上去像"按 logId 搜不到入参";
+     * 不置 full 则每行被截 500 字符, 长的 requestParam 会被切掉。
+     */
+    @Test
+    void timelineFactoryEnablesOldestFirstAndFull() {
+        LingluMcpClient.SlsQuery q = LingluMcpClient.SlsQuery.timeline(
+                "cloudonlineapi", "00044-172.16.1.2_abc", "100", "200", 30);
+        assertTrue(q.oldestFirst(), "反查同请求上下文必须时间正序, 否则拿不到最早的 [begin] 行");
+        assertTrue(q.full(), "入参不能被截断, 否则恰好丢掉最关键的那一段");
+        assertEquals(30, q.line());
+        assertEquals("cloudonlineapi", q.logstore());
     }
 
     // ---------- 熔断 ----------

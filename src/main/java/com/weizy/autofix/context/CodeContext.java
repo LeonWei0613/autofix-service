@@ -36,8 +36,47 @@ public class CodeContext {
     /** dgate 网关实查的表元数据(索引/行数/体积), LLM 诊断权威输入 */
     @Builder.Default
     private List<TableMeta> tableMetas = new ArrayList<>();
+    /**
+     * 同 logId 反查的请求上下文(linglu MCP 实查生产日志)。
+     * 无 logId(定时任务/MQ/线程池) 或查不到时为 null, prompt 里整块不出现,
+     * 行为与接入前逐字一致。不加 @Builder.Default: 它的"没有"就是 null,
+     * 给个空对象反而会让下游误以为查到了但内容为空。
+     */
+    private RequestContext requestContext;
     /** 上下文总字符数(用于 token 控制) */
     private int totalChars;
+
+    /**
+     * 同一次请求的上下文。
+     *
+     * 存在的理由: ERROR 行只有异常与堆栈, 没有触发它的入参, 而根因常在入参里。
+     * AF-20261109-335 的真因是客户端传了空 orderId, 但系统只看到 NumberFormatException,
+     * 于是把补丁修在了 patientAge 的解析处——症状消了, 根因还在, 换个入口照样复现。
+     */
+    @Data
+    @Builder
+    public static class RequestContext {
+        private String logId;
+        /** 请求路径, 从 [begin] 行的 requestUri 提取; 拿不到时为 null */
+        private String requestUri;
+        /** 请求方法(GET/POST) */
+        private String requestMethod;
+        /**
+         * 原始入参, 从 [begin] 行的 requestParam 提取。
+         * **空串/空数组也是有效结论**(那恰恰是根因), 故用 null 区分"没提取到"与"提取到了空值"——
+         * 两者对诊断的意义完全相反, 不能混为一谈。
+         */
+        private String requestParam;
+        /** 精简时间线: 每行 "HH:mm:ss.SSS 文件:行号 消息摘要" */
+        @Builder.Default
+        private List<String> timeline = new ArrayList<>();
+        /** 该 logId 在窗口内的日志总行数(linglu 返回的"共 N 条") */
+        private int totalLines;
+        /** 时间线是否因预算被裁剪(要在 prompt 里明说, 否则 LLM 会把不完整当成完整) */
+        private boolean truncated;
+        /** 本次反查耗时(ms): 这一步是给诊断链路加的额外延迟, 必须可观测 */
+        private long elapsedMs;
+    }
 
     /** 表元数据(dgate 实查) */
     @Data

@@ -145,6 +145,43 @@ public class ReportWriter {
                 .append(SlsErrorPuller.format(agg.getLastSeen())).append(")\n");
         sb.append("- 环境: ").append(agg.envLabel()).append("\n\n");
 
+        CodeContext.RequestContext rc = ctx.getRequestContext();
+        if (rc != null) {
+            // 报告必须留下这一块: 人要能核对 LLM 到底看到了什么证据。
+            // 诊断结论与入参矛盾时(入参明明是空串、结论却说某字段缺失),
+            // 只有报告里摆着入参才能当场发现——AF-20261109-335 就是这么误判并一路过完四道 gate 的。
+            sb.append("## 同请求上下文(按 logId 反查生产日志)\n\n");
+            sb.append("- logId: `").append(rc.getLogId()).append("`\n");
+            if (rc.getRequestUri() != null || rc.getRequestMethod() != null) {
+                sb.append("- 请求: ");
+                if (rc.getRequestMethod() != null) {
+                    sb.append(rc.getRequestMethod()).append(' ');
+                }
+                sb.append(rc.getRequestUri() == null ? "(未提取到 URI)" : rc.getRequestUri()).append('\n');
+            }
+            // 与 prompt 同口径: "没提取到"与"提取到空值"分开说, 后者往往就是根因
+            if (rc.getRequestParam() != null) {
+                sb.append("- **实际入参**: `").append(rc.getRequestParam()).append("`\n");
+            } else {
+                sb.append("- 实际入参: (该请求日志中未提取到, 不代表入参为空)\n");
+            }
+            List<String> tl = nullSafe(rc.getTimeline());
+            if (!tl.isEmpty()) {
+                sb.append("- 执行时间线: 共 ").append(rc.getTotalLines()).append(" 行, 下列 ")
+                        .append(tl.size()).append(" 行");
+                if (rc.isTruncated()) {
+                    sb.append("(节选)");
+                }
+                sb.append(" · 反查耗时 ").append(rc.getElapsedMs()).append("ms\n");
+                sb.append("\n```\n");
+                for (String l : tl) {
+                    sb.append(l).append('\n');
+                }
+                sb.append("```\n");
+            }
+            sb.append('\n');
+        }
+
         sb.append("## 代码上下文\n\n");
         if (ctx.getRepoName() != null) {
             sb.append("- 仓库: ").append(ctx.getRepoName()).append('\n');

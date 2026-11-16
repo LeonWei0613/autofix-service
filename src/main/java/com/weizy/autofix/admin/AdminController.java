@@ -243,6 +243,22 @@ public class AdminController {
         out.put("requestTimeoutSeconds", c.getRequestTimeoutSeconds());
         out.put("allowedTools", c.getAllowedTools());
         out.put("circuitOpen", mcp.circuitOpen());
+        // 子开关与全部参数都必须暴露: 2026-11-16 用启动参数临时关掉 request-context 做对照
+        // 实验时, status 里看不到它, 只能靠"日志有没有反查行"间接推断——而"没反查日志"
+        // 既可能是开关关了, 也可能是本轮就没有带 logId 的错误, 两者分不开。
+        // 另一个理由: request-context 的配置值恰好与 Java 默认值全相等, 如果 YAML 键名写错
+        // 导致绑定静默失败, 行为上看不出任何差别 —— 把生效值回显出来才能证伪。
+        AutoFixProperties.Mcp.RequestContext rc = c.getRequestContext();
+        Map<String, Object> rcc = new LinkedHashMap<>();
+        rcc.put("enabled", rc.isEnabled());
+        rcc.put("windowBeforeSeconds", rc.getWindowBeforeSeconds());
+        rcc.put("windowAfterSeconds", rc.getWindowAfterSeconds());
+        rcc.put("maxLines", rc.getMaxLines());
+        rcc.put("timelineMaxLines", rc.getTimelineMaxLines());
+        rcc.put("timelineLineMaxChars", rc.getTimelineLineMaxChars());
+        rcc.put("paramMaxChars", rc.getParamMaxChars());
+        out.put("requestContext", rcc);
+        out.put("requestContextActive", rc.isEnabled() && mcp.enabled());
         out.put("live", live);
         if (!live) {
             return out;
@@ -290,13 +306,16 @@ public class AdminController {
             @RequestParam(name = "query", required = false, defaultValue = "\" ERROR \"") String query,
             @RequestParam(name = "from", required = false, defaultValue = "-2h") String from,
             @RequestParam(name = "to", required = false) String to,
-            @RequestParam(name = "line", required = false, defaultValue = "2") int line) {
+            @RequestParam(name = "line", required = false, defaultValue = "2") int line,
+            @RequestParam(name = "oldest-first", required = false, defaultValue = "false") boolean oldestFirst,
+            @RequestParam(name = "full", required = false, defaultValue = "false") boolean full) {
         // logstore 缺省用拉取配置里的第一个: 那肯定是真正在用的服务, 比写死一个强
         String ls = (logstore == null || logstore.isBlank())
                 ? props.getSls().getLogstores().split(",")[0].trim()
                 : logstore.trim();
         long t0 = System.currentTimeMillis();
-        Optional<String> r = mcp.slsSearch(ls, query, from, to, line);
+        Optional<String> r = mcp.slsSearch(new LingluMcpClient.SlsQuery(ls, query, from, to, line,
+                oldestFirst, full));
         long cost = System.currentTimeMillis() - t0;
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -304,6 +323,11 @@ public class AdminController {
         out.put("logstore", ls);
         out.put("query", query);
         out.put("window", from + " ~ " + (to == null || to.isBlank() ? "now" : to));
+        // 这两个参数回显很必要: 反查同请求上下文时 oldest-first 传错会只拿到 [end] 行,
+        // 看上去像"搜不到 [begin]", 实际是被返回窗口切掉了(2026-11-16 实际踩过)
+        out.put("line", line);
+        out.put("oldestFirst", oldestFirst);
+        out.put("full", full);
         out.put("ok", r.isPresent());
         out.put("elapsedMs", cost);
         out.put("circuitOpen", mcp.circuitOpen());
