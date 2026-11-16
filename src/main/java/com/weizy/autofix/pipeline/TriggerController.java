@@ -67,7 +67,13 @@ public class TriggerController {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("service", "autofix-service");
         m.put("ready", props.ready());
-        m.put("slsConfigured", !props.getSls().getAccessKeyId().isBlank());
+        // slsConfigured 原先只查 AK ID 不查 secret: secret 空着它也报 true,
+        // 2026-11-16 实际误导过一次(新 ID 已填、secret 未填, 拉取报 Empty key 而 health 全绿)。
+        // 故改成"真能用"的语义(ID 与 secret 都非空), 并逐项暴露以便定位缺哪一项;
+        // ready() 是完整判据但不说缺哪项, 两者互补。
+        m.put("slsConfigured", !props.getSls().getAccessKeyId().isBlank()
+                && !props.getSls().getAccessKeySecret().isBlank());
+        m.put("slsSecretConfigured", !props.getSls().getAccessKeySecret().isBlank());
         m.put("llmConfigured", !props.getLlm().getApiKey().isBlank());
         m.put("dingtalkConfigured", !props.getDingtalk().getWebhook().isBlank());
         m.put("logstores", props.getSls().getLogstores());

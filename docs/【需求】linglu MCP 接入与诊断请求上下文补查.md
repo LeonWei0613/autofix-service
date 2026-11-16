@@ -297,6 +297,16 @@ Boot 默认监听所有网卡（`lsof` 实测 `TCP *:18090 LISTEN`），而 `/ad
   不整文件 Read**；插入用不含密钥值的锚点行做 `original_text`。
   本次 linglu 令牌反而处理对了（脚本本地搬运，只打印长度），说明我知道正确做法，
   只是没把它推广到「读」这个动作上——**读也是泄露面**
+- **后续处置（2026-11-16 当日完成）**：用户已在 RAM 控制台轮换 SLS AK/SK。
+  时间线：15:56 旧 AK 被禁用（`AccessKeyId is disable`）→ 16:26 被删除
+  （`AccessKeyId not found`）→ 17:58 新 ID+secret 落入 local yml。
+  轮换期间拉取失败但**游标不推进**，新凭证生效后首轮从 15:25 断点补拉，
+  16:26~17:58 这段的错误一条未丢（首轮 `window=2026-11-16 15:25:14 ~` 实证）。
+  顺带修掉 `/health` 的一个假绿缺陷：`slsConfigured` 原先只查 AK ID 不查 secret，
+  secret 空着也报 true（本次就被它误导过一次：拉取报 `Empty key` 而 health 全绿）；
+  现改为 ID 与 secret 都非空才算 true，并新增 `slsSecretConfigured` 便于定位缺哪项。
+  **权限收窄尚未做**：自定义 Policy（只读 7 个 logstore + 3 个只读 Action）已给出但未挂，
+  见遗留待办 4
 
 **问题 2：`AdminController` 类注释「服务只监听 localhost」是未经核实的错误陈述**
 - 现象：注释声称只有本机能访问，实测 `application.yml` 未配 `server.address`，
