@@ -11,6 +11,7 @@ import com.weizy.autofix.ledger.FixRecordStore.PatchInfo;
 import com.weizy.autofix.ledger.PatternCaseStore;
 import com.weizy.autofix.ledger.ResolveStatus;
 import com.weizy.autofix.llm.LlmDiagnosis;
+import com.weizy.autofix.mcp.LingluMcpClient;
 import com.weizy.autofix.patch.WorktreeContext;
 import com.weizy.autofix.patch.WorktreeManager;
 import com.weizy.autofix.replay.PatchReplayService;
@@ -38,10 +39,18 @@ import java.util.Optional;
 /**
  * 管理接口: 标状态、加/停豁免、查台账、手动发日报。
  *
- * 全部是无鉴权的本机接口(服务只监听 localhost)。这是当前部署形态的硬限制:
- * 群里其他人 curl 不到, 所以"人工标记"实际上只有跑服务的人能做。
- * 真要开放给团队, 得先解决两件事 —— 加鉴权、以及把服务部署到大家都能访问的机器上。
- * 在那之前, 卡片上只印本机命令, 不印"群内回复"这种收不到的指令。
+ * **全部无鉴权**, 且 2026-11-16 实测发现可达范围比原先记的大得多:
+ * application.yml 只配了 server.port 没配 server.address, 所以实际监听
+ * `*:18090`(所有网卡, lsof 证据: TCP *:18090 LISTEN), 内网任意机器都能直接调
+ * (curl http://本机内网IP:18090/admin/ledger → 200)。
+ *
+ * 这里此前写着"全部是无鉴权的本机接口(服务只监听 localhost)"——那是**未经核实的
+ * 错误陈述**。含 patch-deliver(能往公司仓库推分支建 MR)、exemptions(能改豁免规则)、
+ * ledger(全量台账) 在内的端点一直是内网可达的。当前没出事只是因为"没人知道地址",
+ * 而不是"访问不到"——两者安全性完全不同。
+ *
+ * 因此卡片上仍只印本机命令(不印"群内回复"这种收不到的指令); 而要开放给团队或对外,
+ * 必须先做两件事 —— 加鉴权、显式绑定 server.address, 再谈部署位置。
  */
 @Slf4j
 @RestController
@@ -63,6 +72,7 @@ public class AdminController {
     private final PatternCaseStore cases;
     private final ReportWriter reportWriter;
     private final PatchReplayService replayService;
+    private final LingluMcpClient mcp;
 
     /**
      * 标记某个工单的解决状态。
@@ -204,6 +214,106 @@ public class AdminController {
         out.put("totalHits", exemptions.totalHits());
         out.put("count", rows.size());
         out.put("rules", rows);
+        return out;
+    }
+
+    /**
+     * linglu MCP 接入状态。
+     *
+     * 存在的理由: 令牌配错 / 白名单写错 / linglu 不可达这三种情况在诊断链路里都表现为
+     * "静默降级"(那是刻意设计——MCP 不可用不该阻断诊断), 于是从外部完全看不出到底
+     * 接没接上。这个端点是唯一的可观测入口。
+     *
+     * 安全: **绝不回显令牌值**, 只报有无与长度。本接口无鉴权(服务只监听 localhost),
+     * 回显值等于把令牌摊给任何能看到响应的人。
+     *
+     * @param live true(默认)时真实调一次 tools/list 验证可达; false 只看配置不发请求
+     */
+    @GetMapping("/mcp/status")
+    public Map<String, Object> mcpStatus(@RequestParam(name = "live", required = false,
+            defaultValue = "true") boolean live) {
+        AutoFixProperties.Mcp c = props.getMcp();
+        String token = c.getToken();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("enabled", c.isEnabled());
+        out.put("tokenPresent", token != null && !token.isBlank());
+        out.put("tokenLength", token == null ? 0 : token.strip().length());
+        out.put("usable", c.usable());
+        out.put("url", c.getBaseUrl() + c.getEndpoint());
+        out.put("requestTimeoutSeconds", c.getRequestTimeoutSeconds());
+        out.put("allowedTools", c.getAllowedTools());
+        out.put("circuitOpen", mcp.circuitOpen());
+        out.put("live", live);
+        if (!live) {
+            return out;
+        }
+        Optional<List<String>> tools = mcp.listToolNames();
+        out.put("reachable", tools.isPresent());
+        tools.ifPresent(names -> {
+            out.put("serverToolCount", names.size());
+            out.put("serverTools", names);
+            List<String> blocked = new ArrayList<>();
+            for (String n : names) {
+                if (!c.toolAllowed(n)) {
+                    blocked.add(n);
+                }
+            }
+            out.put("blockedTools", blocked);
+            List<String> absent = new ArrayList<>();
+            for (String a : c.getAllowedTools()) {
+                if (a != null && !a.isBlank() && !names.contains(a.trim())) {
+                    absent.add(a.trim());
+                }
+            }
+            // 白名单里写了、服务端却没有的工具 = 配置把名字写错了。这种错静默失效最难查,
+            // 所以显式报出来, 而不是只在调用时返回 empty
+            out.put("allowedButAbsentOnServer", absent);
+        });
+        return out;
+    }
+
+    /**
+     * 真实调一次 sls_search, 验证"令牌有效"之外的另一半: SLS 数据权限。
+     *
+     * 为何有了 mcp/status 还需要它: status 的 live 探测走 tools/list, 只能证明令牌
+     * 过得了鉴权; 而 sls_search 还要过 linglu 侧的 SLS 权限与 logstore 范围。
+     * "令牌有效但查不到日志"在诊断链路里同样表现为静默降级, 所以需要一个能当场
+     * 区分两者的入口。
+     *
+     * 返回体刻意带上原始文本(截断): 排查时要看到 linglu 到底回了什么,
+     * 而不是只知道"成功/失败"。注意文本可能含生产业务数据(订单号等),
+     * 本接口无鉴权、仅监听 localhost, 不要把它暴露到外网。
+     */
+    @PostMapping("/mcp/probe")
+    public Map<String, Object> mcpProbe(
+            @RequestParam(name = "logstore", required = false) String logstore,
+            @RequestParam(name = "query", required = false, defaultValue = "\" ERROR \"") String query,
+            @RequestParam(name = "from", required = false, defaultValue = "-2h") String from,
+            @RequestParam(name = "to", required = false) String to,
+            @RequestParam(name = "line", required = false, defaultValue = "2") int line) {
+        // logstore 缺省用拉取配置里的第一个: 那肯定是真正在用的服务, 比写死一个强
+        String ls = (logstore == null || logstore.isBlank())
+                ? props.getSls().getLogstores().split(",")[0].trim()
+                : logstore.trim();
+        long t0 = System.currentTimeMillis();
+        Optional<String> r = mcp.slsSearch(ls, query, from, to, line);
+        long cost = System.currentTimeMillis() - t0;
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("tool", "sls_search");
+        out.put("logstore", ls);
+        out.put("query", query);
+        out.put("window", from + " ~ " + (to == null || to.isBlank() ? "now" : to));
+        out.put("ok", r.isPresent());
+        out.put("elapsedMs", cost);
+        out.put("circuitOpen", mcp.circuitOpen());
+        String text = r.orElse("");
+        out.put("chars", text.length());
+        out.put("text", text.length() > 3000 ? text.substring(0, 3000) + "…(已截断)" : text);
+        if (!r.isPresent()) {
+            out.put("hint", "降级为空。依次怀疑: 令牌过期/失效 → 时间窗未覆盖 → logstore 名写错"
+                    + "(linglu 写错时会返回完整列表) → query 语法。详见服务日志的 [mcp] 行");
+        }
         return out;
     }
 

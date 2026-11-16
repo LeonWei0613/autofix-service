@@ -50,6 +50,42 @@ autofix:
     query: "\" ERROR \""
     lookback-minutes: 480
 
+  # ============ linglu MCP 客户端(2026-11-16 接入) ============
+  # linglu 是公司用了很久的生产工单排查平台, 通过 MCP 暴露 14 个工具, 对本工程有用的是:
+  #   sls_search        查生产日志, 支持任意 query / 绝对时间窗 / logId
+  #   search_knowledge  查代码知识库(100+ 仓), 含"历史排查经验"与 PRD
+  #   search_code / read_source_file / read_code   查源码快照
+  #
+  # 接入动机(具体到一次误判): AF-20261109-335 的根因是 orderId 传了空串, 而决定性证据
+  #   (RequestFilter:41 的 [begin]…requestParam) 与 ERROR 行同 logId 但**不是同一行**;
+  #   SlsErrorPuller 只取 ERROR 那一行, 于是系统从来没看过入参, 把空 orderId 判成了
+  #   patientAge 缺失。补丁修在症状上, 四 gate 全绿也没拦住——因为闸门验的是
+  #   "补丁是否符合诊断", 不是"诊断是否符合事实"。
+  #   详见《【需求】补丁链路人工交付通道与首次端到端MR》第八章。
+  #
+  # transport 实测结论(2026-11-16 三步探针: 协议层 curl/python + JVM 层 McpProbe):
+  #   • POST /mcp + Accept: application/json, text/event-stream → 200 且返回 application/json
+  #     ⇒ 是 streamable HTTP, 必须用 HttpClientStreamableHttpTransport
+  #   • GET  /mcp + Accept: text/event-stream → 25s 超时只收到 45 字节(流挂着不结束)
+  #     ⇒ 老式 SSE transport 会卡死, 不能用
+  #   • 无 Mcp-Session-Id 响应头 ⇒ 服务端无状态, 不发 initialize 也能直接 tools/call
+  #   • 不带 Authorization → 401 {"error":"无效或已吊销的 MCP 令牌"} ⇒ 鉴权必需
+  #   • mcp-core 0.16.0 在 Boot 3.2.5 的降级依赖下实测可用
+  #     (reactor-core 3.7.0→3.6.5, jackson-annotations 2.19.2→2.15.4) ⇒ 无需升级 Boot
+  mcp:
+    # 默认关: 令牌在 application-local.yml(不入库), 没令牌时开着只会每轮报错
+    enabled: false
+    base-url: https://linglu.xiaoluyy.com
+    endpoint: /mcp
+    # 令牌走环境变量或 application-local.yml, 与 sls/llm/mr 的既有惯例一致
+    token: ${AUTOFIX_LINGLU_MCP_TOKEN:}
+    request-timeout-seconds: 90
+    # 工具白名单: 14 个工具里只放开只读检索类。刻意排除——
+    #   dws(钉钉写操作)、submit_feedback(会往平台产生反馈工单)、review_feedback(仅管理员)、
+    #   dgate_exec_sql(能执行 SQL)、extract_video_frames / describe_image_attachment(与诊断无关)。
+    # 一旦让 LLM 自主决定调哪个工具, 这个白名单就是唯一挡住副作用的闸门。
+    allowed-tools: sls_search,search_knowledge,search_code,read_source_file,read_code
+
   # ============ 环境过滤与脱敏 ============
   env:
     # 只处理命中网段的错误; 留空=不过滤。

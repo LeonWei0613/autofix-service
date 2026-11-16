@@ -24,6 +24,7 @@ public class AutoFixProperties {
     private Filter filter = new Filter();
     private Schedule schedule = new Schedule();
     private Dgate dgate = new Dgate();
+    private Mcp mcp = new Mcp();
     private Git git = new Git();
     private Status status = new Status();
     private Digest digest = new Digest();
@@ -250,6 +251,52 @@ public class AutoFixProperties {
         private Map<String, String> databaseUuids = new LinkedHashMap<>();
         /** 库名 -> dataSourceUuid (元数据同步触发) */
         private Map<String, String> dataSourceUuids = new LinkedHashMap<>();
+    }
+
+    /**
+     * linglu MCP 客户端(2026-11-16 接入)。
+     * linglu 是公司生产工单排查平台, 经 MCP 暴露 sls_search / search_knowledge 等 14 个工具。
+     * 对本工程的价值不是"多一个日志源"(SLS 已用 aliyun-log SDK 直连), 而是能按 logId
+     * 或任意 query 反查**同一次请求的其它日志行**——ERROR 行本身往往不含入参,
+     * 而根因常在入参里(AF-20261109-335 就是把空 orderId 误判成 patientAge 缺失)。
+     */
+    @Data
+    public static class Mcp {
+        /** 总开关。令牌缺失时必须保持 false, 否则每轮都会连接失败刷错误日志 */
+        private boolean enabled = false;
+        /** MCP 服务基址(不含路径)。SDK 要求 baseUrl 与 endpoint 分开传 */
+        private String baseUrl = "https://linglu.xiaoluyy.com";
+        /** MCP 端点路径 */
+        private String endpoint = "/mcp";
+        /** Bearer 令牌, **不含** "Bearer " 前缀(前缀由代码拼), 值走环境变量或 application-local.yml */
+        private String token = "";
+        /** 单次 tools/call 超时。sls_search 查大时间窗可能几十秒, 故显著大于 dgate 的 30s */
+        private int requestTimeoutSeconds = 90;
+        /**
+         * 工具白名单。**空 = 一个都不允许**, 不是全放开:
+         * 自动链路里一旦让 LLM 自主选工具, 白名单是唯一挡住副作用的闸门
+         * (14 个工具里 dws/submit_feedback/dgate_exec_sql 都有写副作用),
+         * 所以这道的默认必须是"关"而不是"开"。
+         */
+        private List<String> allowedTools = new ArrayList<>();
+
+        /** 开关开着且令牌非空才可用; 二者缺一律视为未接入(调用方应静默降级) */
+        public boolean usable() {
+            return enabled && token != null && !token.isBlank();
+        }
+
+        public boolean toolAllowed(String name) {
+            if (name == null || name.isBlank()) {
+                return false;
+            }
+            String n = name.trim();
+            for (String t : allowedTools) {
+                if (t != null && n.equals(t.trim())) {
+                    return true;
+                }
+            }
+            return false;
+        }
     }
 
     /**

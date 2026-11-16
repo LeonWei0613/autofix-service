@@ -44,6 +44,16 @@
             <version>3.45.3.0</version>
         </dependency>
 
+        <!-- MCP 客户端: 接入 linglu(公司生产工单排查平台)的工具集。
+             实测 linglu 的 /mcp 是 streamable HTTP(POST 返回 application/json),
+             不是老式 SSE(GET 会挂住不结束), 所以必须用 HttpClientStreamableHttpTransport。
+             只引 SDK 不引 Spring AI: 避免为此把 Boot 3.2.5 升到 3.4.x。 -->
+        <dependency>
+            <groupId>io.modelcontextprotocol.sdk</groupId>
+            <artifactId>mcp</artifactId>
+            <version>0.16.0</version>
+        </dependency>
+
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
