@@ -1,5 +1,12 @@
 server:
   port: 18090
+  # 显式绑定回环地址(2026-11-16)。此前未配 address, Boot 默认监听 *:18090(所有网卡,
+  # lsof 实测 TCP *:18090 LISTEN), 而 /admin/** 全部无鉴权 —— 含 patch-deliver
+  # (能往公司仓库推分支建 MR)、exemptions(能改豁免规则)、ledger(全量台账)、
+  # mcp/probe(能查生产日志), 内网任意机器知道 IP 就能直接调。
+  # 卡片上印的全是 localhost 命令, 故绑回环不影响任何现有用法。
+  # 若将来要让团队远程访问, 必须先加鉴权再解除这行, 不要直接删。
+  address: 127.0.0.1
 
 spring:
   application:
