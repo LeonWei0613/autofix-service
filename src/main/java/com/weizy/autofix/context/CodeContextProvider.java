@@ -78,8 +78,15 @@ public class CodeContextProvider {
 
         // 选中引用已算好的切片按预算截断(不重复跑 git show)
         int budget = props.getLlm().getMaxInputChars();
+        // 业务帧切片之外再补一段「ERROR 记录点」(见 sliceLogSite): 全局异常处理器这类
+        // **捕获方**不在异常堆栈里, 只靠业务帧会系统性漏掉真正要改的那个文件。
+        // 追加在末尾而不是插到最前: 帧序就是栈序(抛出点在前), 对真业务 bug 而言
+        // 抛出点优先级更高, 不该被记录点挤掉; 预算真不够时舍弃的是最外层调用帧。
+        List<CodeContext.CodeSlice> candidates =
+                appendLogSite(sel.slices(), sliceLogSite(repoPath, sel.ref(), gitTree(repoPath, sel.ref()), e));
+        // gitTree 有 treeCache, 上面重复调用是缓存命中, 不会再跑一次 ls-tree
         List<CodeContext.CodeSlice> slices = new ArrayList<>();
-        for (CodeContext.CodeSlice slice : sel.slices()) {
+        for (CodeContext.CodeSlice slice : candidates) {
             if (budget <= 500) {
                 break;
             }
@@ -330,6 +337,103 @@ public class CodeContextProvider {
 
     /** 源码定位结果: 仓库内相对路径 + 文件内容 */
     private record Source(String relPath, String content) {
+    }
+
+    /**
+     * 把记录点切片追加到业务帧切片末尾, 按仓库内相对路径去重。
+     * 返回新列表而不改入参: sel.slices() 是 selectRef 算好的结果, 原地改会让
+     * 「哪些帧参与了版本计分」与「哪些切片进了 prompt」两个集合静默分叉。
+     *
+     * 去重必要: 当日志记录点本身就是业务帧之一(常见于业务类自己 catch 后打 ERROR),
+     * 不去重会把同一个文件切两遍, 白占 token 预算还可能挤掉真正的抛出点。
+     */
+    static List<CodeContext.CodeSlice> appendLogSite(List<CodeContext.CodeSlice> frames,
+                                                     CodeContext.CodeSlice logSite) {
+        if (logSite == null) {
+            return frames;
+        }
+        boolean alreadySliced = frames.stream()
+                .anyMatch(s -> logSite.getFile() != null && logSite.getFile().equals(s.getFile()));
+        if (alreadySliced) {
+            return frames;
+        }
+        List<CodeContext.CodeSlice> out = new ArrayList<>(frames);
+        out.add(logSite);
+        // 追加与否必须可从日志判定: 它直接决定了模型能不能给出 diff,
+        // 不打这行就只能从报告的切片数反推, 而报告不会告诉你「为何没切到 handler」
+        log.info("追加 ERROR 记录点切片: {} 从第 {} 行起(不在异常堆栈内, 不参与版本计分)",
+                logSite.getFile(), logSite.getStartLine());
+        return out;
+    }
+
+    /**
+     * ERROR 日志记录点切片。**不参与版本计分**, 由 build() 追加在业务帧切片之后。
+     *
+     * <h3>为什么需要它</h3>
+     * 业务帧来自**异常的堆栈**, 而堆栈是抛出那一刻的快照 —— 捕获并打 ERROR 的那段代码
+     * 根本不在里面。全局异常处理器(@RestControllerAdvice)是最典型的形态: 堆栈全是 Spring
+     * 参数绑定与 Filter, 真正要改的 handler 一行都切不到。
+     *
+     * 实测 AF-20261117-294(cloudonlineapi, MissingServletRequestParameterException):
+     * 只切到 LoginFilter / RequestFilter 两段, 模型拿不到 CloudOnlineApiExceptionHandler 源码,
+     * 按 system 第 7 条契约(diff 路径必须逐字照抄切片标题里给出的相对路径)只能把顶层 patch
+     * 留空 —— 补丁链路 ABORTED「LLM 未产出 patch 字段」。那是**契约正确生效**, 不是模型偷懒。
+     *
+     * 影响面(2026-11-17 台账实测): location 落在 *ExceptionHandler 的非归档工单 19/180 ≈ 11%,
+     * 当日 6 张新单里占 3 张。这一类此前**结构上**就出不了补丁, 与模型能力无关。
+     *
+     * <h3>为什么不能塞进 selectRef 计分</h3>
+     * 记录点的方法名未知(日志只给「文件:行号」), 只能按行号取窗口, lineMatched 恒为 false;
+     * 而 selectRef 的 verified 要求「定位到源码的帧全部对上」。把它混进去会让这类工单永远
+     * 拿不到 lineVerified —— 那是 PASSED 唯一的客观闸(`06c969c` 引入), 结果是补丁永远过不了
+     * 审查, 比现在的 ABORTED 更糟。
+     *
+     * @return 定位不到源码(或事件没带文件/行号)时返回 null, 调用方按原样只用业务帧切片
+     */
+    CodeContext.CodeSlice sliceLogSite(Path repoPath, String ref, List<String> tree, ErrorEvent e) {
+        if (e == null || e.getFile() == null || e.getFile().isBlank() || e.getLine() <= 0) {
+            return null;
+        }
+        String simpleName = e.getFile().trim().replaceFirst("\\.java$", "");
+        // logger 是缩写全名(c.x.c.c.e.h.CloudOnlineApiExceptionHandler), 按它拼出的路径必然
+        // 匹配不上, 于是 locateInTree 自然落到「按简名找、优先 /src/main/java/」那一档——正是想要的。
+        // 不能拿 simpleName 当 outerFqcn: 那一档不校验 src/main/java, 同名文件在多模块仓库里会切错。
+        String outerFqcn = (e.getLogger() == null || e.getLogger().isBlank()) ? simpleName : e.getLogger().trim();
+        Source src = readSource(repoPath, ref, tree, outerFqcn, simpleName);
+        if (src == null) {
+            return null;
+        }
+        String[] lines = src.content().split("\n", -1);
+        String code;
+        int startLine;
+        if (src.content().length() <= SLICE_MAX_CHARS) {
+            // 整文件优先: 记录点常见于全局处理器, 修复往往要**同时动 import 与方法体**,
+            // 只给行号附近 ±16 行看不到 import 段, 模型产出的 diff 会缺 import 而编译不过。
+            // 89 行的 CloudOnlineApiExceptionHandler 约 3KB, 远低于 6000 上限。
+            code = src.content();
+            startLine = 1;
+        } else if (e.getLine() <= lines.length) {
+            // 文件太大给不了全文: 退回与 sliceMethod 兜底同宽的窗口, 至少保证记录点本身在切片里
+            int from = Math.max(0, e.getLine() - 16);
+            int to = Math.min(lines.length, e.getLine() + 16);
+            code = join(lines, from, to);
+            startLine = from + 1;
+        } else {
+            return null;
+        }
+        if (code.length() > SLICE_MAX_CHARS) {
+            code = code.substring(0, SLICE_MAX_CHARS) + "\n// ...(切片长度截断)";
+        }
+        return CodeContext.CodeSlice.builder()
+                .className(simpleName)
+                .file(src.relPath())
+                // 不是真方法名, 是给人和模型看的来源标注: 这一段是「谁把这件事记成 ERROR」,
+                // 与上面按堆栈帧切出来的方法切片性质不同, 混着标会让模型误判改动点
+                .methodName("(ERROR 记录点, 非堆栈帧)")
+                .startLine(startLine)
+                .code(code)
+                .lineMatched(false)
+                .build();
     }
 
     /**
