@@ -213,6 +213,9 @@ autofix:
     enabled: true
     # 单轮豁免命中占总事件比例超过该值 -> WARN 日志 + 日报高亮。
     # 这道闸是防止豁免变成黑洞: 规则写宽了会悄悄吞掉真 bug, 而台账上一切正常、群里一片安静。
+    # **只统计未标 expected 的规则**: 刻意豁免(下面两条支付规则)天然吞掉大部分事件,
+    # 算进来会让这道闸从 2026-11-16 起每轮都打 100% —— 永远红着的告警最终会被忽略,
+    # 而它本该抓的是"某条新规则悄悄吞掉真 bug"。刻意部分仍单独报数, 不隐藏。
     alert-ratio-percent: 50
     # 声明式规则(随工程进版本库, 团队共识可 review)。运行时通过
     # POST /admin/exemptions 加的规则存 SQLite(source=MANUAL), 两处合并生效;
@@ -230,6 +233,14 @@ autofix:
     # 经过该入口的所有异常都吞掉(包括新代码里的真 bug)。写规则时尽量用完整类名。
     #
     # reason 建议每条都写: 半年后没人记得为什么加, 就无法判断这条规则还该不该留着。
+    #
+    # expected(可选, 默认 false): true = 刻意豁免, 即"这条规则吞掉的量是团队已明确决议
+    # 不治理的, 已经人看过并认可", 其命中量不计入上面的占比告警。
+    #   不改变是否豁免, 不改变 hit_count 累计, 不改变日报逐条展示(会标 "(刻意)")。
+    #   默认 false 是刻意的: 新规则默认应该被告警盯着, 要人显式背书才能免监督。
+    #   **以配置为准**(与 reason 不同): 启动时会把库里已存在行的 expected 对齐到这里的值,
+    #   所以在 yml 里补 expected 一定生效。运行时改 MANUAL/SINK 规则用
+    #   POST /admin/exemptions/{id}/expected 与 .../unexpected。
     #
     # 为什么把规则写在这里、而不是只用 POST /admin/exemptions: 接口加的规则只落在
     # ~/.autofix/ledger.db —— 仓库外、不受版本控制。**丢库或换机器就会静默失效**,
@@ -250,6 +261,8 @@ autofix:
       # 线上 2026-11-10 15:07 那轮 exemptByRule 里 YeePay*#*=1、pushed=0。
       - scope: LOCATION
         pattern: "YeePay*#*"
+        # 刻意豁免: 支付不参与是 2026-11-10 用户明确决议, 命中量不该再天天触发占比告警
+        expected: true
         reason: "易宝(YeePay)支付/退款全链路不参与自动修复: 支付太敏感且属他人功能(2026-11-10 用户确认)。实证漏网案例 AF-20261029-895(325次, 诊断 high、补丁资格具备)与 AF-20261102-709(1486次), 均为 YeePayDubboServiceImpl.notifyTransfer 到 YeePayCoreServiceImpl.advanceRefundSuccess 退款通知定位不到退款明细。"
       # 这条刻意用**全限定包名**而不是 `Refund*#*` 简名: LOCATION 按简名匹配会**跨服务命中**,
       # 而"退款"语义在云四服务里可能是本团队自己的功能, 简名通配会连我们的退款 bug 一起吞掉。
@@ -258,6 +271,8 @@ autofix:
       # 非易宝渠道类兜底。负向对照已验证: 构造的 RefundApplyBizServiceImpl#apply 不被本条命中。
       - scope: LOCATION
         pattern: "com.xiaoluyy.order.core.service.refund.*#*"
+        # 同上: 退款链路不参与是同一份决议, 属刻意豁免
+        expected: true
         reason: "order-service 退款路由包不参与自动修复: 属支付退款链路, 太敏感(2026-11-10 用户确认)。刻意用全包名而非 Refund* 简名, 避免跨服务误吞本团队自己的退款逻辑。"
       # ---- 其余 5 条支付类规则仍在 SQLite(source=MANUAL), 本次未迁移 ----
       # id=1 已经全额退款 / id=2 Ping++退款发起失败 / id=3 Kong Error / id=4 refundAll failed /

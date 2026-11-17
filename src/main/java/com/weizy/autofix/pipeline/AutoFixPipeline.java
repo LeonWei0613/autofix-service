@@ -119,6 +119,11 @@ public class AutoFixPipeline {
             int diagnoseBudget = props.getPipeline().getMaxDiagnosePerRun();
             // 规则 -> 命中事件数: 汇总卡与 /run/now 靠它回答"哪条豁免规则吞得最多"
             Map<String, Integer> exemptByRule = new LinkedHashMap<>();
+            // 只收未标 expected 的规则命中量, 供占比告警使用。与 exemptByRule 分开而不是
+            // 共用一个带标记的结构: 两个口径都要完整保留(全量进汇总卡, 非刻意进告警),
+            // 合到一起会让读日志的人自己去做减法
+            Map<String, Integer> unexpectedExemptByRule = new LinkedHashMap<>();
+            int unexpectedExemptEvents = 0;
             List<String> failedItems = new ArrayList<>();
             List<String> dryRunReports = new ArrayList<>();
             // 观察态到期复查(事件处理之前): 归零的归档 TRANSIENT, 再现的升级正常链路。
@@ -163,6 +168,13 @@ public class AutoFixPipeline {
                             exempted++;
                             exemptedEvents += agg.getCount();
                             exemptByRule.merge(r.note(), agg.getCount(), Integer::sum);
+                            // 占比告警只看未背书的部分: 刻意豁免(支付/退款链路)的量是团队已决议
+                            // 不治理的, 算进来会让这道闸每轮都红(实测 100% 被 Pingpp 一条吞光),
+                            // 红久了就没人看, 而它本该抓的是"新规则悄悄吞真 bug"
+                            if (!r.exemptExpected()) {
+                                unexpectedExemptEvents += agg.getCount();
+                                unexpectedExemptByRule.merge(r.note(), agg.getCount(), Integer::sum);
+                            }
                         }
                         case DRY_RUN -> dryRunReports.add(r.reportPath());
                     }
@@ -177,7 +189,8 @@ public class AutoFixPipeline {
                     roundTally.add(TokenMeter.end());
                 }
             }
-            warnIfExemptionSwallowsTooMuch(events.size(), exemptedEvents, exemptByRule);
+            warnIfExemptionSwallowsTooMuch(events.size(), exemptedEvents,
+                    unexpectedExemptEvents, unexpectedExemptByRule);
             if (deferred > 0) {
                 // 与豁免超阈值同级告警: 触发即意味着信号量超出单轮处理能力,
                 // 要么是新接了大流量 logstore, 要么线上真在批量出错——两种都得有人看
@@ -228,6 +241,11 @@ public class AutoFixPipeline {
             if (exemptedEvents > 0) {
                 summary.put("exemptedEvents", exemptedEvents);
                 summary.put("exemptByRule", exemptByRule);
+                // 两者相等时不输出: 全部未背书是常态, 多一个同值字段只是噪声。
+                // 不相等才意味着本轮有刻意豁免参与, 此时必须能从 /run/now 看出告警算的是哪一部分
+                if (unexpectedExemptEvents != exemptedEvents) {
+                    summary.put("unexpectedExemptEvents", unexpectedExemptEvents);
+                }
             }
             if (!autoStatus.isEmpty()) {
                 summary.putAll(autoStatus);
@@ -256,9 +274,20 @@ public class AutoFixPipeline {
      * @param note        EXEMPTED 时是命中的豁免规则标识, 其余情况是决策原因(仅供日志与摘要)
      * @param patternKey  命中的模式 key(未命中为 null)——本轮模式命中统计的数据源
      * @param patchResult 补丁链路结果(未进链路为 null)——补丁统计与预算扣减的数据源
+     * @param exemptExpected 仅 EXEMPTED 有意义: 命中的规则是否已标为刻意豁免。
+     *                    true 时该条命中量不计入豁免占比告警(详见 ExemptionStore 类注释)
      */
     record Result(Outcome outcome, String reportPath, String note, String patternKey,
-                  PatchFlow.PatchFlowResult patchResult) {
+                  PatchFlow.PatchFlowResult patchResult, boolean exemptExpected) {
+
+        /**
+         * 非豁免路径用不到 exemptExpected, 给个五参便捷构造, 避免其余六处调用点全填 false
+         * (填了也没意义, 反而把真正需要传值的那一处淹没掉)。只有 EXEMPTED 走六参形式。
+         */
+        Result(Outcome outcome, String reportPath, String note, String patternKey,
+               PatchFlow.PatchFlowResult patchResult) {
+            this(outcome, reportPath, note, patternKey, patchResult, false);
+        }
 
         /**
          * 补丁链路 outcome: NONE(未进链路) / PATCHED / MR_CREATED / ...
@@ -316,7 +345,7 @@ public class AutoFixPipeline {
             }
             log.info("[{}] 豁免{}: {} 本轮 {} 次, 原因={}", agg.getFingerprint(),
                     dryRun ? "(试跑不计数)" : "", rule.label(), agg.getCount(), rule.reason());
-            return new Result(Outcome.EXEMPTED, null, rule.label(), null, null);
+            return new Result(Outcome.EXEMPTED, null, rule.label(), null, null, rule.expected());
         }
 
         // ①.5 延迟确认(发版窗口瞬时错误)。豁免之后的第二个降噪门, 在退避/上下文/LLM 之前
@@ -638,16 +667,35 @@ public class AutoFixPipeline {
     /**
      * 豁免占比告警。豁免最危险的失效方式不是"没豁免掉", 而是"悄悄吞掉了真问题",
      * 所以占比必须有个阈值把声音发出来, 而不是只在库里静静累计。
+     *
+     * 只算**未标 expected** 的规则。刻意豁免(如支付全链路不参与)天然会吞掉大部分事件,
+     * 算进来的后果是这道闸从 2026-11-16 起每轮都打 100%——一个永远红着的告警最终会被忽略,
+     * 而它本该拦下的是"某条新规则悄悄吞掉真 bug"。
+     *
+     * 但刻意豁免吃大头时仍打一条 INFO: 完全静默等于把这部分量变成黑洞,
+     * 与告警要防的失效方式同构。降级不降可见性。
+     *
+     * @param exemptedEvents   本轮全部被豁免的事件数(含刻意)
+     * @param unexpectedEvents 其中未标 expected 的部分, 告警只算这个
      */
-    private void warnIfExemptionSwallowsTooMuch(int events, int exemptedEvents, Map<String, Integer> byRule) {
+    private void warnIfExemptionSwallowsTooMuch(int events, int exemptedEvents,
+                                                int unexpectedEvents, Map<String, Integer> unexpectedByRule) {
         if (events <= 0 || exemptedEvents <= 0) {
             return;
         }
-        int percent = (int) Math.round(exemptedEvents * 100.0 / events);
+        int percent = (int) Math.round(unexpectedEvents * 100.0 / events);
         int threshold = props.getExempt().getAlertRatioPercent();
         if (percent >= threshold) {
-            log.warn("本轮 {}% 的事件({}/{})被豁免规则吞掉, 已超阈值 {}% —— 请复核规则是否过宽: {}",
-                    percent, exemptedEvents, events, threshold, byRule);
+            log.warn("本轮 {}% 的事件({}/{})被未标 expected 的豁免规则吞掉, 已超阈值 {}% —— "
+                            + "请复核规则是否过宽, 或把已确认刻意不治理的标为 expected: {}",
+                    percent, unexpectedEvents, events, threshold, unexpectedByRule);
+            return;
+        }
+        int deliberate = exemptedEvents - unexpectedEvents;
+        if (deliberate > 0) {
+            log.info("本轮豁免 {} 个事件, 其中刻意豁免(expected) {} 个不计入告警; "
+                            + "未背书豁免占比 {}%(阈值 {}%)",
+                    exemptedEvents, deliberate, percent, threshold);
         }
     }
 

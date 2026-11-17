@@ -14,9 +14,12 @@ import org.springframework.stereotype.Component;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
@@ -31,8 +34,21 @@ import java.util.regex.PatternSyntaxException;
  *   CONFIG —— application.yml 里声明, 随工程进版本库(团队共识、可 code review)
  *   MANUAL —— 运行时通过管理接口加的, 只存 SQLite(临时决定、不必发版)
  *
- * 豁免最大的风险不是"没豁免掉", 而是"悄悄豁免掉了真问题"。因此这里刻意保留了三处可观测性:
- * 每条规则的 reason(必填)、hit_count(累计吞了多少)、以及汇总卡上的占比告警。
+ * 豁免最大的风险不是"没豁免掉", 而是"悄悄豁免掉了真问题"。因此这里刻意保留了四处可观测性:
+ * 每条规则的 reason(必填)、hit_count(累计吞了多少)、汇总卡上的占比告警、
+ * 以及 expected 标记(见下)。
+ *
+ * <h3>expected: 刻意豁免与非预期豁免必须分开算账</h3>
+ *
+ * 占比告警的原意是"规则写宽了会悄悄吞掉真 bug"。但有一类规则的命中量是**团队已明确
+ * 决议不治理**的(支付/退款全链路), 它们天然会吞掉大部分事件——实测 2026-11-16 起
+ * 每一轮都打 `本轮 100% 的事件(22/22)被豁免规则吞掉, 已超阈值 50%`, 其中 2300 余条
+ * 来自 Pingpp 这一条刻意规则。告警天天红着, 最终就会被忽略(狼来了), 而真正该被它抓到
+ * 的"某条新规则悄悄吞掉真 bug"反而淹没在里面。
+ *
+ * 所以 expected=true 的规则, 其命中量**不计入告警占比**。它不是"关掉告警"的开关:
+ * 是否豁免、hit_count 累计、日报展示都不变, 变的只是"这部分量已经被人看过并认可"。
+ * 未表态的规则(默认 false)照旧全额计入告警——**新增规则默认是可疑的, 要人显式背书**。
  */
 @Slf4j
 @Component
@@ -58,9 +74,23 @@ public class ExemptionStore {
     /**
      * @param source  CONFIG(配置声明) / MANUAL(接口新增) / SINK(标豁免时自动沉淀)
      * @param hitCount 累计吞掉的事件数(跨轮累加, 重启不清零)
+     * @param expected true=刻意豁免(团队已决议不治理), 命中量不计入占比告警;
+     *                 false=未表态, 全额计入。详见类注释
      */
     public record Rule(long id, ExemptScope scope, String pattern, String reason,
-                       String source, boolean enabled, int hitCount, long lastHitAt, long createdAt) {
+                       String source, boolean enabled, int hitCount, long lastHitAt, long createdAt,
+                       boolean expected) {
+
+        /**
+         * 便捷构造: expected 默认 false(未背书)。
+         *
+         * 默认值选 false 而不是 true 是安全取向: 漏标只会让告警多响一次(吵但不漏),
+         * 默认 true 则等于新规则一出生就免监督, 而那道闸存在的意义正是盯新规则。
+         */
+        public Rule(long id, ExemptScope scope, String pattern, String reason,
+                    String source, boolean enabled, int hitCount, long lastHitAt, long createdAt) {
+            this(id, scope, pattern, reason, source, enabled, hitCount, lastHitAt, createdAt, false);
+        }
 
         /** 人读标识, 日志与汇总卡用 */
         public String label() {
@@ -85,11 +115,13 @@ public class ExemptionStore {
                   hit_count INTEGER DEFAULT 0,
                   last_hit_at INTEGER DEFAULT 0,
                   created_at INTEGER,
+                  expected INTEGER DEFAULT 0,
                   UNIQUE(scope, pattern)
                 );
                 """;
         try {
             db.execDdl(ddl);
+            migrate();
             syncFromConfig();
             reload();
         } catch (Exception ex) {
@@ -100,21 +132,59 @@ public class ExemptionStore {
     }
 
     /**
+     * 幂等 schema 迁移: 老库的 exemption 表没有 expected 列。
+     *
+     * 用 PRAGMA table_info 判存在再 ALTER, 而不是靠捕获异常——重复启动不该刷错误日志
+     * (与 FixRecordStore.migrate 同一做法)。
+     *
+     * 为什么默认 0 而不是把存量规则全部当刻意豁免: 默认值直接决定了告警还有没有用。
+     * 全部当 expected 等于上线即把这道闸拆了; 全部当非 expected 才是现状(告警继续红),
+     * 再由人逐条背书。失败时保持"吵但不漏"。
+     */
+    private void migrate() throws Exception {
+        try (Connection c = db.open()) {
+            Set<String> cols = new HashSet<>();
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery("PRAGMA table_info(exemption)")) {
+                while (rs.next()) {
+                    cols.add(rs.getString("name"));
+                }
+            }
+            if (!cols.contains("expected")) {
+                try (Statement st = c.createStatement()) {
+                    st.execute("ALTER TABLE exemption ADD COLUMN expected INTEGER DEFAULT 0");
+                }
+                log.info("豁免表迁移: 新增列 expected(存量规则默认非刻意豁免, 需逐条人工背书)");
+            }
+        }
+    }
+
+    /**
      * 把 yml 里声明的规则落库(source=CONFIG), 这样配置规则与运行时规则共用一套命中计数。
      *
      * 用 INSERT OR IGNORE 命中 UNIQUE(scope,pattern): 运行时把某条配置规则停用后,
      * 重启不会被"重新启用"。代价是改了 yml 里的 reason 不会同步到已存在的行(以库为准)。
+     *
+     * **expected 是例外, 以配置为准**: 它是团队级策略分类, 必须能 review、能跟版本回滚。
+     * 若也走 INSERT OR IGNORE, 在 yml 里给已存在的规则补上 `expected: true` 会**静默无效**
+     * (行已在库里, INSERT 被 IGNORE, 新值没人读)——而告警依旧天天红, 从外部完全看不出
+     * 自己的配置根本没生效。这正是本工程反复记录的那类陷阱, 所以单独 UPDATE 并打出变更日志。
      */
     private void syncFromConfig() {
         List<AutoFixProperties.Exempt.Rule> rules = props.getExempt().getRules();
         if (rules == null || rules.isEmpty()) {
             return;
         }
-        String sql = "INSERT OR IGNORE INTO exemption (scope, pattern, reason, source, enabled, created_at)" +
-                " VALUES (?,?,?,'CONFIG',1,?)";
+        String sql = "INSERT OR IGNORE INTO exemption (scope, pattern, reason, source, enabled, created_at, expected)" +
+                " VALUES (?,?,?,'CONFIG',1,?,?)";
+        String syncExpected = "UPDATE exemption SET expected=? WHERE scope=? AND pattern=?" +
+                " AND IFNULL(expected,0)<>?";
         long now = System.currentTimeMillis() / 1000;
         int added = 0;
-        try (Connection c = db.open(); PreparedStatement ps = c.prepareStatement(sql)) {
+        int synced = 0;
+        try (Connection c = db.open();
+             PreparedStatement ps = c.prepareStatement(sql);
+             PreparedStatement us = c.prepareStatement(syncExpected)) {
             for (AutoFixProperties.Exempt.Rule r : rules) {
                 ExemptScope scope = ExemptScope.parse(r.getScope());
                 if (scope == null || r.getPattern() == null || r.getPattern().isBlank()) {
@@ -122,17 +192,33 @@ public class ExemptionStore {
                     log.warn("忽略非法豁免配置: scope={} pattern={}", r.getScope(), r.getPattern());
                     continue;
                 }
+                String pattern = r.getPattern().trim();
+                int exp = r.isExpected() ? 1 : 0;
                 ps.setString(1, scope.name());
-                ps.setString(2, r.getPattern().trim());
+                ps.setString(2, pattern);
                 ps.setString(3, blankTo(r.getReason(), "(配置未写原因)"));
                 ps.setLong(4, now);
+                ps.setInt(5, exp);
                 added += ps.executeUpdate();
+                // 行已存在时 INSERT 被 IGNORE, expected 靠这条 UPDATE 对齐配置
+                us.setInt(1, exp);
+                us.setString(2, scope.name());
+                us.setString(3, pattern);
+                us.setInt(4, exp);
+                if (us.executeUpdate() > 0) {
+                    synced++;
+                    log.info("豁免规则 {}:{} 的 expected 已按配置对齐为 {}",
+                            scope.name(), pattern, r.isExpected());
+                }
             }
         } catch (Exception ex) {
             log.error("豁免配置同步失败: {}", ex.getMessage());
         }
         if (added > 0) {
             log.info("从配置新增 {} 条豁免规则", added);
+        }
+        if (synced > 0) {
+            log.info("从配置对齐 {} 条豁免规则的 expected 标记", synced);
         }
     }
 
@@ -362,6 +448,33 @@ public class ExemptionStore {
         return updated;
     }
 
+    /**
+     * 标记/取消"刻意豁免"。与 setEnabled 一样必须 reload:
+     * match() 返回的是内存态 active 里的 Rule 实例, 不重载则管道会一直用旧的 expected 值,
+     * 表现为"接口返回 updated=true 但告警依旧红"。
+     *
+     * 注意与 CONFIG 规则的优先级: 在 yml 里声明了 expected 的规则, 重启会被 syncFromConfig
+     * 按配置改回去。这是刻意的——团队级策略以版本库为准, 接口改的是没进 yml 的 MANUAL/SINK 规则。
+     */
+    public boolean setExpected(long id, boolean expected) {
+        String sql = "UPDATE exemption SET expected=? WHERE id=?";
+        boolean updated;
+        try (Connection c = db.open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setInt(1, expected ? 1 : 0);
+            ps.setLong(2, id);
+            updated = ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("豁免规则 expected 标记失败 #{}: {}", id, ex.getMessage());
+            return false;
+        }
+        if (updated) {
+            reload();
+            log.info("豁免规则 #{} 已{}刻意豁免标记(命中量{}计入告警占比)",
+                    id, expected ? "加上" : "取消", expected ? "不" : "");
+        }
+        return updated;
+    }
+
     /** 全部规则(含停用), 启用优先、命中多的靠前 —— 管理接口与汇总卡共用 */
     public List<Rule> list() {
         return query("SELECT * FROM exemption ORDER BY enabled DESC, hit_count DESC, id", null);
@@ -388,7 +501,21 @@ public class ExemptionStore {
 
     /** 启用规则的累计命中总数, 汇总卡上与"本轮事件数"对比算占比 */
     public long totalHits() {
-        String sql = "SELECT COALESCE(SUM(hit_count),0) FROM exemption WHERE enabled=1";
+        return sumHits("SELECT COALESCE(SUM(hit_count),0) FROM exemption WHERE enabled=1");
+    }
+
+    /**
+     * 未标 expected 的启用规则累计命中数 —— 占比告警只该看这一部分。
+     *
+     * 分母仍用 totalHits(刻意豁免的事件也是系统看见的错误, 不能从分母里拿掉),
+     * 所以这个占比读作"看见的错误里, 有多少被**没人背书过**的规则吞了"。
+     */
+    public long unexpectedHits() {
+        return sumHits("SELECT COALESCE(SUM(hit_count),0) FROM exemption" +
+                " WHERE enabled=1 AND IFNULL(expected,0)=0");
+    }
+
+    private long sumHits(String sql) {
         try (Connection c = db.open();
              PreparedStatement ps = c.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
@@ -425,7 +552,8 @@ public class ExemptionStore {
                 rs.getInt("enabled") != 0,
                 rs.getInt("hit_count"),
                 rs.getLong("last_hit_at"),
-                rs.getLong("created_at"));
+                rs.getLong("created_at"),
+                rs.getInt("expected") != 0);
     }
 
     private static String blankTo(String s, String fallback) {

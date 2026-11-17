@@ -30,7 +30,9 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -238,6 +240,73 @@ class DiagnoseBudgetGateTest {
         verify(llmClient, times(2)).diagnose(any(), any(), any());
     }
 
+    // ==================== 刻意豁免不计入占比告警 ====================
+
+    /**
+     * Result 必须把规则的 expected 标记带出来。
+     *
+     * 轮级占比告警算的是"本轮事件里有多少被**未背书**的规则吞了", 而判定依据
+     * 只能从 processOne 的返回值里拿——标记丢在这里, 告警就会退回每轮 100% 的老样子。
+     */
+    @Test
+    void exemptedResultCarriesExpectedFlagFromRule() {
+        var exempt = agg("fp-exempt", 5);
+        when(exemptions.match(exempt)).thenReturn(Optional.of(expectedRule()));
+
+        AutoFixPipeline.Result r = pipeline.processOne(exempt, true, 10, 10);
+
+        assertEquals(AutoFixPipeline.Outcome.EXEMPTED, r.outcome());
+        assertTrue(r.exemptExpected(), "命中刻意豁免规则时, 标记必须传给轮级统计");
+    }
+
+    /** 未背书的规则走同一条路径, 但标记必须是 false(默认值选错等于新规则免监督) */
+    @Test
+    void exemptedResultIsUnexpectedByDefault() {
+        var exempt = agg("fp-exempt", 5);
+        when(exemptions.match(exempt)).thenReturn(Optional.of(rule()));
+
+        AutoFixPipeline.Result r = pipeline.processOne(exempt, true, 10, 10);
+
+        assertEquals(AutoFixPipeline.Outcome.EXEMPTED, r.outcome());
+        assertFalse(r.exemptExpected());
+    }
+
+    /**
+     * 摘要里两个口径并存: exemptedEvents 是全量, unexpectedExemptEvents 是告警口径。
+     *
+     * 复现 2026-11-16 的真实形态: 支付链路(已背书)吞掉绝大多数, 另有一条新规则吞少量。
+     * 全量必须保留——刻意豁免的量也要可见, 否则"标 expected"就变成"把这部分藏起来"。
+     */
+    @Test
+    void summarySplitsDeliberateFromUnexpectedExemptions() throws Exception {
+        props.getPipeline().setMaxDiagnosePerRun(10);
+        var pay = agg("fp-pay", 22);
+        var stray = agg("fp-stray", 3);
+        stubPull(List.of(pay, stray));
+        when(exemptions.match(pay)).thenReturn(Optional.of(expectedRule()));
+        when(exemptions.match(stray)).thenReturn(Optional.of(rule()));
+
+        Map<String, Object> s = pipeline.runOnce(true);
+
+        assertEquals(2, num(s.get("exempted")));
+        assertEquals(25, num(s.get("exemptedEvents")), "全量口径不变: 刻意豁免也要可见");
+        assertEquals(3, num(s.get("unexpectedExemptEvents")), "告警口径只算未背书的那部分");
+    }
+
+    /** 全部未背书是常态, 此时不输出同值字段(多一个没信息量的数只会淡化真正触发的那天) */
+    @Test
+    void summaryOmitsUnexpectedFieldWhenNothingIsDeliberate() throws Exception {
+        props.getPipeline().setMaxDiagnosePerRun(10);
+        var a = agg("fp-a", 4);
+        stubPull(List.of(a));
+        when(exemptions.match(a)).thenReturn(Optional.of(rule()));
+
+        Map<String, Object> s = pipeline.runOnce(true);
+
+        assertEquals(4, num(s.get("exemptedEvents")));
+        assertNull(s.get("unexpectedExemptEvents"));
+    }
+
     // ==================== 夹具 ====================
 
     /** 三道降噪门全放行(不豁免、非瞬时); 试跑下退避被绕过, 故不需要 stub ledger */
@@ -250,6 +319,16 @@ class DiagnoseBudgetGateTest {
         when(puller.pull(anyLong(), anyLong())).thenReturn(List.of(event("chat-service")));
         when(aggregator.aggregate(any())).thenReturn(aggs);
         when(transiency.verdict(any())).thenReturn(notSuspected());
+    }
+
+    /**
+     * 只桩拉取与聚合, 不桩延迟确认。用于**全部指纹都被豁免**的轮次:
+     * 豁免是 processOne 的第一道门, 根本走不到 transiency.verdict,
+     * 而严格模式下多余的桩会直接判失败。
+     */
+    private void stubPull(List<FingerprintAggregator.AggregatedError> aggs) throws Exception {
+        when(puller.pull(anyLong(), anyLong())).thenReturn(List.of(event("chat-service")));
+        when(aggregator.aggregate(any())).thenReturn(aggs);
     }
 
     /** 从"建上下文"到"写报告"的全部桩: 走到这里说明闸门已放行 */
@@ -270,6 +349,12 @@ class DiagnoseBudgetGateTest {
     private ExemptionStore.Rule rule() {
         return new ExemptionStore.Rule(1L, ExemptScope.LOCATION, "com.x.Foo#*",
                 "测试用豁免规则", "test", true, 0, 0L, 0L);
+    }
+
+    /** 已背书的刻意豁免规则(支付链路形态): 命中量不计入占比告警 */
+    private ExemptionStore.Rule expectedRule() {
+        return new ExemptionStore.Rule(2L, ExemptScope.LOCATION, "com.x.Pay#*",
+                "支付链路刻意不参与", "test", true, 0, 0L, 0L, true);
     }
 
     private ErrorEvent event(String logstore) {

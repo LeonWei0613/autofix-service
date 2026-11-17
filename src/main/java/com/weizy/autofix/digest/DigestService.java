@@ -241,9 +241,14 @@ public class DigestService {
      * 豁免项不进"待修问题"统计(工具判对了, 只是业务上不可动), 但必须持续可见:
      * 一条过宽的规则悄悄吞掉八成错误时, 台账上一切正常、群里一片安静,
      * 而这个系统实际上已经名存实亡了。
+     *
+     * 占比只算**未标 expected** 的规则, 与管道里的轮级告警同口径。刻意豁免(支付链路)
+     * 的量已有人背书, 算进来会让这一行永远带 ⚠️——实测从 2026-11-16 起每轮 100%,
+     * 而它本该抓的是"新规则悄悄吞真 bug"。但刻意部分仍单独报数, 不隐藏。
      */
     private void exemptSection(StringBuilder sb, Stats stats, int top) {
         long exemptHits = exemptions.totalHits();
+        long unexpectedHits = exemptions.unexpectedHits();
         int enabled = exemptions.enabledCount();
         // 有启用规则就必须出这一节, 哪怕一次都没命中。两个理由:
         //   ① 刚加完规则的人需要从日报确认它真的被加载了, 否则只能去翻日志;
@@ -253,19 +258,29 @@ public class DigestService {
             return;
         }
         List<ExemptionStore.Rule> rules = exemptions.topHits(top);
-        // 分母是"系统看见的全部错误"= 豁免吞掉的 + 进过台账的
+        // 分母是"系统看见的全部错误"= 豁免吞掉的 + 进过台账的。
+        // 刻意豁免的事件也是看见的错误, 不能从分母里拿掉——否则占比会被算高,
+        // 反而把"已背书那部分占比很大"这个事实藏了
         long seen = exemptHits + stats.totalHits();
-        int percent = seen == 0 ? 0 : (int) Math.round(exemptHits * 100.0 / seen);
+        int percent = seen == 0 ? 0 : (int) Math.round(unexpectedHits * 100.0 / seen);
         sb.append('\n').append("#### 🛡 豁免(不治理, 不计入误报率)");
         if (exemptHits > 0) {
             sb.append(" 累计吞掉 ").append(exemptHits).append(" 次");
+            long deliberate = exemptHits - unexpectedHits;
+            if (deliberate > 0) {
+                sb.append("(其中刻意豁免 ").append(deliberate).append(" 次不计入告警)");
+            }
         } else if (enabled > 0) {
             sb.append(" 启用 ").append(enabled).append(" 条规则, 尚未吞掉任何事件");
         }
         sb.append('\n');
         for (ExemptionStore.Rule r : rules) {
             sb.append("> ").append(DingMarkdown.escape(r.label()))
-                    .append(" · ").append(r.hitCount()).append("次 · ")
+                    .append(" · ").append(r.hitCount()).append("次")
+                    // 刻意豁免逐条标出来: 只看汇总数无法回答"到底哪几条在吞",
+                    // 而复核规则时需要的正是这个粒度
+                    .append(r.expected() ? "(刻意)" : "")
+                    .append(" · ")
                     .append(DingMarkdown.escape(r.reason())).append(BR);
         }
         if (rules.isEmpty()) {
@@ -275,10 +290,10 @@ public class DigestService {
         }
         int threshold = props.getExempt().getAlertRatioPercent();
         if (percent >= threshold) {
-            sb.append("> ⚠️ 豁免占全部命中 ").append(percent).append("%, 已超阈值 ").append(threshold)
-                    .append("% —— 请复核规则是否过宽").append(BR);
+            sb.append("> ⚠️ 未背书豁免占全部命中 ").append(percent).append("%, 已超阈值 ").append(threshold)
+                    .append("% —— 请复核规则是否过宽, 或把已确认刻意不治理的标为 expected").append(BR);
         } else {
-            sb.append("> 占全部命中 ").append(percent).append("%(告警阈值 ").append(threshold).append("%)")
+            sb.append("> 未背书豁免占全部命中 ").append(percent).append("%(告警阈值 ").append(threshold).append("%)")
                     .append(BR);
         }
     }

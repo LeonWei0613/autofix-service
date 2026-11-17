@@ -203,6 +203,45 @@ public class AdminController {
         return out;
     }
 
+    /**
+     * 标为刻意豁免: 该规则的命中量不再计入"豁免占比超阈值"告警。
+     *
+     * 存在的理由: 支付/退款这类团队已决议不治理的链路天然吞掉大部分事件,
+     * 算进占比会让告警每轮都红(实测 100%), 红久了就没人看。标了之后告警只盯未背书的规则。
+     *
+     * **不会降低豁免本身的可观测性**: hit_count 照旧累计, 日报照旧逐条列出并标(刻意)。
+     *
+     * 注意: 在 application.yml 里声明了 expected 的 CONFIG 规则, 重启会按配置对齐回去
+     * (团队级策略以版本库为准); 本接口适用于改 MANUAL/SINK 规则。
+     */
+    @PostMapping("/exemptions/{id}/expected")
+    public Map<String, Object> markExpected(@PathVariable long id) {
+        return setExpected(id, true);
+    }
+
+    /** 取消刻意豁免标记: 该规则重新计入告警占比(默认态) */
+    @PostMapping("/exemptions/{id}/unexpected")
+    public Map<String, Object> unmarkExpected(@PathVariable long id) {
+        return setExpected(id, false);
+    }
+
+    private Map<String, Object> setExpected(long id, boolean expected) {
+        boolean ok = exemptions.setExpected(id, expected);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", id);
+        out.put("expected", expected);
+        out.put("updated", ok);
+        if (!ok) {
+            out.put("error", "规则 #" + id + " 不存在");
+        } else {
+            // 回显生效后的占比口径: 改这个标记的唯一目的就是让告警不再恒红,
+            // 不回显就得等到下一轮日志才知道到底生效了没
+            out.put("totalHits", exemptions.totalHits());
+            out.put("unexpectedHits", exemptions.unexpectedHits());
+        }
+        return out;
+    }
+
     /** 全部豁免规则(含停用), 命中多的靠前 */
     @GetMapping("/exemptions")
     public Map<String, Object> listExemptions() {
@@ -212,6 +251,8 @@ public class AdminController {
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("totalHits", exemptions.totalHits());
+        // 告警算的是这个数: 与 totalHits 并列回显, 才能看出有多少量已被人背书
+        out.put("unexpectedHits", exemptions.unexpectedHits());
         out.put("count", rows.size());
         out.put("rules", rows);
         return out;
@@ -735,6 +776,7 @@ public class AdminController {
         m.put("reason", r.reason());
         m.put("source", r.source());
         m.put("enabled", r.enabled());
+        m.put("expected", r.expected());
         m.put("hitCount", r.hitCount());
         m.put("lastHitAt", r.lastHitAt());
         return m;

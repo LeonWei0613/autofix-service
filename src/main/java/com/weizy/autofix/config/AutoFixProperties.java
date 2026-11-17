@@ -162,7 +162,8 @@ public class AutoFixProperties {
         private boolean enabled = true;
         /** 声明式规则(随工程进版本库); 运行时通过 HTTP 加的规则存 SQLite, 两处合并生效 */
         private List<Rule> rules = new ArrayList<>();
-        /** 单轮豁免命中占总事件比例超过该值时, 在汇总卡里告警(防止豁免变成黑洞) */
+        /** 单轮豁免命中占总事件比例超过该值时, 在汇总卡里告警(防止豁免变成黑洞)。
+         *  只统计**未标 expected** 的规则——刻意豁免的量已有人背书, 算进来会让告警永远红着 */
         private int alertRatioPercent = 50;
 
         @Data
@@ -172,6 +173,17 @@ public class AutoFixProperties {
             private String pattern = "";
             /** 豁免原因(必填: 无原因就无法事后审计这条规则该不该继续生效) */
             private String reason = "";
+            /**
+             * true = 刻意豁免(团队已明确决议不治理, 如支付/退款全链路),
+             * 其命中量不计入 alert-ratio-percent 占比告警。
+             *
+             * 默认 false 是刻意的: 告警的存在意义就是抓"规则写宽了悄悄吞真 bug",
+             * 新规则默认应被它盯着, 要人显式背书才能免监督。
+             *
+             * **以配置为准**(与 reason 不同): 启动时会把已存在行的 expected 对齐到这里的值。
+             * 理由与陷阱详见 ExemptionStore.syncFromConfig 注释。
+             */
+            private boolean expected = false;
         }
     }
 
