@@ -1,6 +1,7 @@
 # 【架构】autofix-service 整体架构设计
 
-> **文档性质**：系统架构基线。写于 2026-11-18，对应代码 `1190326`。
+> **文档性质**：系统架构基线。写于 2026-11-18，对应代码 `1190326`；2026-11-23 复盘修订
+> （数据流顺序对齐代码实测、配置段对账、补观察态存储形态/脱敏边界/试跑入口）。
 > 所有断言均对着源码核实并标注出处（类名/行号/commit）。代码演进后请同步本文——
 > 与代码不符的架构文档比没有文档更坏，它会把人引向错误的方向。
 >
@@ -30,6 +31,8 @@
 
 > ⚠️ 历史遗留：`README.md` 早期版本写着「本服务全程只读，不碰 git 写操作、不开 MR、不改代码」——那是 V1 的边界，**V2.2 起已不成立**。本次一并纠正。这类「按设计意图而非实际行为下笔」的陈述，本工程已在 `AdminController` 类注释上吃过一次亏（`642f43e` 修正的「服务只监听 localhost」未经核实）。
 
+> **PII 脱敏**：聚合阶段对 message/exception/sql 原文做脱敏后才进指纹与报告（`mask` 段，`FingerprintAggregator.mask()`）。当前规则仅手机号——姓名/证件号/订单号未覆盖（复查 N5）。
+
 ### 试点范围
 
 `patch.include-services` 当前限定 **cloudonlineapi / cloudmanageapi / cloudframeworkapi / cloudreportapi** 四个云系服务；`sls.logstores` 接了 7 个（另含 order-service / passport-service / data-service）。`chat-service` 已于 2026-11-10 从两处双双移除（不归属本团队），但 `repos` 映射刻意保留（惰性配置，不拉取该 logstore 就永不命中）。
@@ -52,7 +55,7 @@ flowchart TD
     end
 
     subgraph BUDGET["预算闸门"]
-        BG["max-diagnose-per-run=10<br/>max-per-run(patch)=0"]
+        BG["max-diagnose-per-run=10<br/>max-per-run(patch)=1"]
     end
 
     subgraph CTX["证据构建"]
@@ -123,7 +126,7 @@ flowchart TD
 | `card` | 钉钉投递 | `CardBuilder`（诊断卡）、`DeliveryNotifier`（交付卡）、`DingTalkCardSender`、`DingMarkdown`（转义+超长截断） |
 | `digest` | 日报 | `DigestService`（cron 9:00，全局快照 + 降噪机制可见性） |
 | `admin` | 管理接口 | `AdminController`（20+ 端点，**无鉴权**，靠 `127.0.0.1` 兜） |
-| `config` | 配置模型 | `AutoFixProperties`（20 个配置段） |
+| `config` | 配置模型 | `AutoFixProperties`（21 个配置段 + `workdir` 标量，见 §十一） |
 
 ---
 
@@ -147,16 +150,17 @@ flowchart TD
      ⑤ 模式库匹配(PatternMatcher)
      ⑥ LLM 诊断(四要素 + confidence + patch + suggestions)
      ⑦ 写报告(ReportWriter, 双写)
-     ⑧ 写台账(FixRecordStore.insert/bump)
-     ⑨ 推诊断卡片(CardBuilder + DingTalkCardSender)
+     ⑧ 推诊断卡片(CardBuilder + DingTalkCardSender)
+     ⑨ 写台账(FixRecordStore.insert/bump, sent 如实记录⑧的投递结果)
      ⑩ 补丁链路(PatchFlow.tryPatch, mode≠off 且 patchReady 且过预算)
 ⑦ warnIfExemptionSwallowsTooMuch() → 豁免占比告警(只算未背书规则)
 ⑧ advanceResolveStatus() → 自动静默/自动转正(必须在游标落盘前)
 ⑨ saveCursor(to)
 ```
 
-**顺序有两处是硬约束**：
+**顺序有三处是硬约束**：
 
+- ⑦→⑧→⑨ 即「报告落盘 → 卡片推送 → 台账落盘」：报告必须先于推送（不可逆动作前证据必须已存在），推送必须先于台账——`insert` 的 `sent` 参数要如实记录投递结果，落账时结果必须已可得。曾把⑧⑨顺序写反过：按「先记账再行动」的直觉写文档，恰好与代码的真实取舍相反（2026-11-23 复盘修正）。
 - `advanceResolveStatus()` 必须在 `saveCursor()` 之前。一旦游标落盘而推进失败，下一轮的 `last_seen` 已被刷新，静默阈值会被推远，问题永远转不成 SILENT。
 - `advanceResolveStatus()` 有三重安全门，其中「本轮确实拿到了事件」这道最关键：SLS 查询条件写错或授权失效时返回的是**空结果而不是异常**，没有这道门，一次静默故障就能把整个台账刷成「已解决」。
 
@@ -181,7 +185,9 @@ stateDiagram-v2
     IGNORED --> RECURRED: 复现
     WONTFIX --> RECURRED: 复现
     EXEMPTED --> RECURRED: 复现
-    [*] --> TRANSIENT: 观察窗内归零(发版噪声)
+    [*] --> SILENT: 疑似发版瞬时, 进观察态(复用 SILENT + note=observe=transient)
+    SILENT --> TRANSIENT: 观察窗到期归零(自动归档)
+    SILENT --> OPEN: 观察期内再现, 疑似被推翻(自动升级)
     TRANSIENT --> [*]: 再现则重新进观察态, 不按复发重推
 ```
 
@@ -223,6 +229,8 @@ stateDiagram-v2
 `TransiencyDetector` 三信号：A 异常类型（连接/加载/超时类，硬条件）、B 时间聚集（span < 10min，硬条件）、C 框架层位置（软条件，只提置信）。
 
 判定为疑似后**不推不诊断**，进观察态 35 分钟（= 调度周期 30min + 余量），到期由 `reviewDueObservations()` 主动复查：归零 → `TRANSIENT` 归档；仍在 → 升级 OPEN 走正常链路。
+
+观察态在台账里的存储形态是**复用 SILENT**：`resolve_status='SILENT'` + `note='observe=transient'` 标记 + `next_remind_at` 承载观察窗到期时刻（`insertObservation`），`dueObservations()` 靠 note 前缀筛查。复用而非独立成态是十态语义稳定的取舍；已知边界：`autoResolve` 只按 `resolve_status='SILENT'` 筛选不看 note，且 `transiency.enabled=false` 时观察行无人复查——该场景下存量观察行 7 天后会被误转 RESOLVED（复盘 N6，代码级修复待定）。
 
 设计要点：只判「疑似」交给观察窗，**不做类型豁免**（那是 `ExemptionStore` 的职责，会永久屏蔽）。分水岭是「短命聚集 vs 持续复现」而非异常类型——反例 AF-20261022-732 同类型异常持续 226 分钟，是真故障。
 
@@ -347,6 +355,8 @@ V2.2 阶段 `AUTO_CANDIDATE` 与 `SEMI` 走同一条流程（都人工合入）�
 | `fix_record` | `af_no` | 工单。含 `fingerprint`/`anchor_key`/`hit_count`/`first_seen`/`last_seen`/`root_cause`/`confidence`/`push_status`/`resolve_status`/`push_count`/`next_remind_at`/`note`/`mode`/`branch_name`/`mr_url`/`review_rounds`/`merged_by`/`reverted`/`revert_of` |
 | `exemption` | `id`，`UNIQUE(scope,pattern)` | 豁免规则。含 `reason`/`source`/`enabled`/`hit_count`/`last_hit_at`/`expected` |
 | `pattern_case` | `case_id` | 模式成熟度案例（真实修复才记，回放不记） |
+
+`note` 字段双重职责：一般备注 + 观察态标记（`observe=transient` 前缀，见 §5.3）——`dueObservations`/`markTransient` 靠它筛查，写这两处查询的人必须知道该约定。
 
 选 SQLite 单文件而非 MySQL：零运维、单进程串行访问、备份即拷文件。代价是**强绑定本机**（换机器/丢库即静默失效），这是遗留待办 9 记录的内容。
 
@@ -481,7 +491,7 @@ V2.2 阶段 `AUTO_CANDIDATE` 与 `SEMI` 走同一条流程（都人工合入）�
 | 端点 | 作用 | 副作用 |
 |---|---|---|
 | `GET /health` | 健康与配置就绪 | 无（注意在 `/admin` 之外） |
-| `POST /run/now` | 手动触发一轮 | 写台账、可能推卡片 |
+| `POST /run/now?dryRun=` | 手动触发一轮（`dryRun=true` 试跑：不动游标/绕过降噪/不推卡/不写台账，补丁链路止于不碰远端，报告落 dryrun/） | 实跑写台账、可能推卡片；试跑无副作用 |
 | `POST /test/sls` `/test/llm` `/test/card` | 单点探针 | `/test/card` 会真推群 |
 | `GET /admin/ledger` `/admin/stats` `/admin/{afNo}` | 台账查询 | 无 |
 | `POST /admin/{afNo}/status?to=` | 改工单状态（严格解析，未知值不回落 OPEN） | 写台账 |
