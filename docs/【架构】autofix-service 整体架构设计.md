@@ -1,7 +1,8 @@
 # 【架构】autofix-service 整体架构设计
 
 > **文档性质**：系统架构基线。写于 2026-11-18，对应代码 `1190326`；2026-11-23 复盘修订
-> （数据流顺序对齐代码实测、配置段对账、补观察态存储形态/脱敏边界/试跑入口）。
+> （数据流顺序对齐代码实测、配置段对账、补观察态存储形态/脱敏边界/试跑入口；
+> 修 N6/N8——autoResolve 排除观察行 + 补齐参数绑定，见 §5.3）。
 > 所有断言均对着源码核实并标注出处（类名/行号/commit）。代码演进后请同步本文——
 > 与代码不符的架构文档比没有文档更坏，它会把人引向错误的方向。
 >
@@ -191,6 +192,9 @@ stateDiagram-v2
     TRANSIENT --> [*]: 再现则重新进观察态, 不按复发重推
 ```
 
+> 注：`SILENT → RESOLVED` 这条自动转正边在 2026-11-23 前从未生效（`autoResolve` 参数绑定缺失，
+> 每次静默返回 0——复盘 N8，已修，详见 §5.3）。
+
 三个语义分组决定了统计口径：
 
 | 分组 | 状态 | 含义 |
@@ -230,7 +234,9 @@ stateDiagram-v2
 
 判定为疑似后**不推不诊断**，进观察态 35 分钟（= 调度周期 30min + 余量），到期由 `reviewDueObservations()` 主动复查：归零 → `TRANSIENT` 归档；仍在 → 升级 OPEN 走正常链路。
 
-观察态在台账里的存储形态是**复用 SILENT**：`resolve_status='SILENT'` + `note='observe=transient'` 标记 + `next_remind_at` 承载观察窗到期时刻（`insertObservation`），`dueObservations()` 靠 note 前缀筛查。复用而非独立成态是十态语义稳定的取舍；已知边界：`autoResolve` 只按 `resolve_status='SILENT'` 筛选不看 note，且 `transiency.enabled=false` 时观察行无人复查——该场景下存量观察行 7 天后会被误转 RESOLVED（复盘 N6，代码级修复待定）。
+观察态在台账里的存储形态是**复用 SILENT**：`resolve_status='SILENT'` + `note='observe=transient'` 标记 + `next_remind_at` 承载观察窗到期时刻（`insertObservation`），`dueObservations()` 靠 note 前缀筛查。复用而非独立成态是十态语义稳定的取舍；原边界：`autoResolve` 只按 `resolve_status='SILENT'` 筛选不看 note，且 `transiency.enabled=false` 时观察行无人复查——该场景下存量观察行 7 天后会被误转 RESOLVED（复盘 N6，2026-11-23 已修：`autoResolve` 显式排除观察行）。
+
+修复 N6 时连带发现 **N8（更严重）**：`autoResolve` 原实现 3 个 SQL 占位符只绑了 2 个参数——未绑定参数在 xerial SQLite JDBC 下按 NULL 参与比较，`WHERE` 恒不命中，**每次调用静默返回 0，无异常无日志**。§5.1 状态机图里「满 7 天自动转正」这条边从未生效过（实证：生产日志零「静默转正失败」记录，台账 SILENT 长期堆积而 RESOLVED 全来自人工标记）。同日已修并补回归单测钉住（`FixRecordStoreTransientTest.observationRowExcludedFromAutoResolve`）。
 
 设计要点：只判「疑似」交给观察窗，**不做类型豁免**（那是 `ExemptionStore` 的职责，会永久屏蔽）。分水岭是「短命聚集 vs 持续复现」而非异常类型——反例 AF-20261022-732 同类型异常持续 226 分钟，是真故障。
 

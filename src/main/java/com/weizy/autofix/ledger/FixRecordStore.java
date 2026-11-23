@@ -562,16 +562,33 @@ public class FixRecordStore {
         }
     }
 
-    /** SILENT 满期自动转正 RESOLVED(仍会因复现而转 RECURRED, 不是终点) */
+    /**
+     * SILENT 满期自动转正 RESOLVED(仍会因复现而转 RECURRED, 不是终点)。
+     *
+     * 观察行(复用 SILENT + note 前缀标记)被显式排除: 它们的去留只能由观察到期复查
+     * 判定(归零→TRANSIENT / 再现→OPEN), 自动转正没经过任何一次「归零确认」——
+     * 把「疑似瞬时」判成「已解决」是语义错误。正常调度下观察行活不过 1-2 轮, 走不到
+     * 这里的 7 天阈值; 但 transiency 开关关闭后复查不再跑, 若无此排除, 存量观察行
+     * 会被静默误转正(复盘 N6, 2026-11-23 修)。
+     *
+     * 另一处连带修复(复盘 N8): 原实现在此有 3 个占位符却只绑了 2 个参数,
+     * 未绑定参数在 xerial SQLite JDBC 下按 NULL 参与比较, COALESCE(updated_at,0) < NULL
+     * 恒不命中 —— 每次调用都静默返回 0, 无异常无日志, 静默自动转正从未生效过
+     * (实证: 生产日志零「静默转正失败」, 台账 SILENT 长期堆积而 RESOLVED 全来自人工)。
+     * 这与 N1 的 bump 吞异常同构: 写路径失败静默化, 靠回归单测钉住。
+     */
     public int autoResolve(long silentBefore) {
         String sql = "UPDATE fix_record SET resolve_status='RESOLVED', resolved_at=?, updated_at=?, " +
                 "note='静默期满自动转正(阈值由 status.auto-resolve-days 控制)' " +
                 "WHERE resolve_status='SILENT' AND COALESCE(updated_at,0) < ? " +
+                "AND (note IS NULL OR note NOT LIKE ?) " +
                 "AND rowid IN (SELECT MAX(rowid) FROM fix_record GROUP BY fingerprint)";
         long now = System.currentTimeMillis() / 1000;
         try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
             ps.setLong(1, now);
-            ps.setLong(2, silentBefore);
+            ps.setLong(2, now);
+            ps.setLong(3, silentBefore);
+            ps.setString(4, NOTE_OBSERVE + "%");
             int n = ps.executeUpdate();
             if (n > 0) {
                 log.info("静默期满: {} 个问题自动转 RESOLVED", n);

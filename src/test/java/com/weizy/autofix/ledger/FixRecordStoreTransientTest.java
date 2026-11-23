@@ -159,4 +159,23 @@ class FixRecordStoreTransientTest {
         assertEquals(0, stats.validBugs(), "TRANSIENT 不计有效 bug —— 干跑周质量口径不被发版噪声污染");
         assertTrue(stats.closed() >= 1);
     }
+
+    @Test
+    void observationRowExcludedFromAutoResolve() {
+        FixRecordStore store = store();
+        long eventTs = System.currentTimeMillis() / 1000 - 120;
+        store.insertObservation("AF-T7", thriftNoise("fp7", eventTs), eventTs + 35 * 60);
+        // 对照: 普通静默行(autoSilence 路径产物形态, note 是"自动探测: ...")
+        store.insert("AF-T8", thriftNoise("fp8", eventTs), Optional.empty(), true, "/tmp/y.md");
+        store.markStatus("fp8", ResolveStatus.SILENT, "自动探测: 连续未复现");
+
+        // 阈值传未来时刻 = 模拟两行的静默期都已满(含 transiency 开关关闭、
+        // 观察行无人复查的 N6 场景)。修复前观察行也在命中集里, 会被误转正
+        long future = System.currentTimeMillis() / 1000 + 60;
+        assertEquals(1, store.autoResolve(future), "只有普通静默行被转正, 观察行被排除");
+
+        assertEquals(ResolveStatus.SILENT, store.latestByFingerprint("fp7").orElseThrow().status(),
+                "观察行去留只能由观察到期复查判定(归零→TRANSIENT/再现→OPEN), 自动转正没经过归零确认");
+        assertEquals(ResolveStatus.RESOLVED, store.latestByFingerprint("fp8").orElseThrow().status());
+    }
 }
