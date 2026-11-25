@@ -263,13 +263,13 @@ unified diff，且路径逐字来自③的切片标题——模型没有某文�
 
 | 契约项 | 内容 |
 |---|---|
-| 抽象职责 | 提供诊断、审查、修订、格式修复、连通探针五类推理操作 |
+| 抽象职责 | 提供诊断、审查、修订、格式修复、豁免复查、连通探针六类推理操作 |
 | 输入契约 | 结构化 prompt（证据包 + 输出契约）；各子操作独立 |
 | 输出契约 | 结构化结果（诊断四要素+置信度+diff；审查结论+证据；修订 diff；格式修复 diff） |
 | 失败语义 | 超时/不可用/解析失败分别可识别；输出不合契约整条作废但留痕 |
 | 降级策略 | 不可用 → 诊断降级为「无诊断」，不阻断台账；**置信度自评不可单独放行** |
-| 当前实现映射 | 百炼 OpenAI 兼容接口（`LlmClient`，模型可配置替换） |
-| 子操作 | diagnose / reviewPatch / revisePatch / fixPatchFormat / ping |
+| 当前实现映射 | 公司 token plan 网关 OpenAI 兼容接口（`LlmClient`，模型可配置替换） |
+| 子操作 | diagnose / reviewPatch / revisePatch / fixPatchFormat / recheck / ping |
 
 ### C5 知识检索（RAG）
 

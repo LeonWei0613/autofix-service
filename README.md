@@ -71,6 +71,7 @@ AUTOFIX_SLS_AK_ID / AUTOFIX_SLS_AK_SECRET
 | `GET /admin/digest/preview` | 日报预览（只生成不推送） | 无 |
 | `GET /admin/mcp/status` | MCP 接入状态（**绝不回显令牌值**） | 无 |
 | `POST /admin/{afNo}/patch-replay?confirm={afNo}` | 回放补丁链路（dry-run） | **不碰远端、不写台账** |
+| `POST /admin/recheck?afNos=AF-xxx,AF-yyy&window=7d` | 豁免工单定向复查：重扫最近日志 + 当前代码 | **只读台账、不改状态、不停用豁免规则、不推卡片** |
 | `POST /admin/{afNo}/patch-deliver?confirm={afNo}` | 人工触发真实交付 | **推分支 + 建 MR + 写台账 + 推交付卡** |
 | `POST /admin/{afNo}/merged?by=<名字>` | 标记 MR 已人工合入 | 工单转 RESOLVED |
 | `POST /admin/{afNo}/status?to=<状态>` | 改工单状态（严格解析，未知值不回落 OPEN） | 写台账 |
@@ -100,7 +101,7 @@ AUTOFIX_SLS_AK_ID / AUTOFIX_SLS_AK_SECRET
 ## 测试
 
 ```bash
-JAVA_HOME=<jdk21 路径> mvn test      # 318 例
+JAVA_HOME=<jdk21 路径> mvn test      # 328 例
 ```
 
 涉及 SQL 语义的测试（schema 迁移、聚合口径、`MAX(rowid)` 遮蔽）一律用**真实 SQLite 临时库**，不用 mock——那些语义内存假实现验不了。涉及日志输出的用 `ListAppender` 断言级别与文本。

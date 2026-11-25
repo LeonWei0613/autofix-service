@@ -11,7 +11,7 @@ server:
 spring:
   application:
     name: autofix-service
-  # 本地私密配置(百炼key/钉钉webhook/SLS AK)放 application-local.yml(已gitignore)或环境变量
+  # 本地私密配置(token plan key/钉钉webhook/SLS AK)放 application-local.yml(已gitignore)或环境变量
   profiles:
     active: local
 
@@ -167,12 +167,14 @@ autofix:
     # 本地缺该引用(未 fetch)时回退读工作区文件, 否则该类无代码切片
     fallback-to-worktree: true
 
-  # ============ LLM 诊断(百炼 OpenAI 兼容) ============
+  # ============ LLM 诊断(OpenAI 兼容) ============
+  # 2026-11-24: 从个人百炼(dashscope.aliyuncs.com)切到公司 token plan 网关,
+  # 协议同为 OpenAI 兼容, 只换 base-url/key/model; key 在 application-local.yml。
   llm:
-    base-url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    base-url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
     api-key: ${AUTOFIX_LLM_KEY:}
-    model: deepseek-v4.1-flash
-    # qwen3.8-2.4t-a95b 额度没了之后用deepseek-v4.1-flash 、kimi-k3.1-pro
+    # token plan 只提供固定模型集合, 换模型必须落在集合内(参考 linglu-assistant 的 model-roles)
+    model: qwen3.8-max
     # 120 -> 300: patch 字段从"建议文本"改成 unified diff 后输出体量翻倍,
     # 实测 120s 会整条 request timed out(超时 = 诊断为空 = 补丁链路无从起跑, 比 ABORTED 更糟)
     # 300 -> 600(2026-11-09): 换 qwen3.8-2.4t-a95b 后单次诊断输出体量再翻倍

@@ -20,7 +20,7 @@ import java.time.Duration;
 import java.util.Optional;
 
 /**
- * LLM 诊断客户端: OpenAI 兼容协议(当前指向百炼兼容模式; 切公司资源仅改 base-url/key 配置)。
+ * LLM 诊断客户端: OpenAI 兼容协议(当前指向公司 token plan 网关; 换网关/模型仅改 base-url/key/model 配置)。
  * 输出仅为建议文本, 不产生任何落盘动作。
  *
  * 全部对外方法最终都收敛到 {@link #chat(LlmStage, String, String)} 一个出口, token 计量
@@ -190,6 +190,59 @@ public class LlmClient {
             log.error("补丁格式修复 LLM 调用失败: {}", ex.getMessage());
             return Optional.empty();
         }
+    }
+
+    /**
+     * 豁免工单定向复查: 输入历史工单 + 最近日志扫描 + 当前代码切片, 输出是否仍在/是否已修的结构化判定。
+     * 与 diagnose 的区别: 不产出 patch, 只回答"这条历史问题现在是否还在"。
+     * 网络/解析失败返回 empty, 调用方降级为纯日志扫描结论(不把基础设施故障当成"已修复")。
+     */
+    public Optional<RecheckVerdict> recheck(String userPrompt) {
+        String key = props.getLlm().getApiKey();
+        if (key == null || key.isBlank()) {
+            log.warn("LLM key 未配置, 跳过复查判定");
+            return Optional.empty();
+        }
+        try {
+            String content = chat(LlmStage.RECHECK, RECHECK_SYSTEM_PROMPT, userPrompt);
+            RecheckVerdict v = parseRecheck(content);
+            if (v == null || !v.valid()) {
+                log.warn("LLM 复查输出无法解析为有效判定: {}", SlsErrorPullerLite.truncate(content, 200));
+                return Optional.empty();
+            }
+            return Optional.of(v);
+        } catch (Exception ex) {
+            log.error("LLM 复查调用失败: {}", ex.getMessage(), ex);
+            return Optional.empty();
+        }
+    }
+
+    private static final String RECHECK_SYSTEM_PROMPT = """
+            你是一名资深 Java 后端线上问题复查专家。你会收到一条历史豁免工单、最近时间窗内的日志扫描结果,
+            以及从当前代码仓库提取的真实代码切片。你的任务不是重新诊断怎么修, 而是判断:
+            **原工单描述的根因, 在当前代码与最近日志证据下, 是否仍然存在。**
+
+            判定纪律(严格遵守):
+            1. 最近日志命中数是客观事实, 优先级高于代码推测。命中数 > 0 时不得输出 LIKELY_FIXED。
+            2. 最近无命中 **不等于** 已修复: 低频问题、日志保留期、环境过滤都可能造成无命中。
+               只有当前代码切片能明确看出原根因已被消除(如已加判空/已改契约/方法已删除)时, 才可给 LIKELY_FIXED。
+            3. 代码切片缺失、行号未对上、或只能看到无关方法时, 给 INSUFFICIENT_EVIDENCE 或 NO_RECENT_HITS, 不得猜已修复。
+            4. 涉及资金/处方/用户凭证/生产数据变更的结论, 必须建议人工评审, 不得建议自动撤销豁免或自动改状态。
+            5. 只输出一个 JSON 对象, 不要 markdown 围栏, 不要额外文字。字段:
+               - "verdict": "STILL_PRESENT"|"LIKELY_FIXED"|"NO_RECENT_HITS"|"INSUFFICIENT_EVIDENCE"
+               - "reason": string, 中文 150 字内, 必须引用最近命中数与关键代码证据
+               - "recommended_action": "KEEP_EXEMPT"|"MARK_RESOLVED"|"REOPEN"|"DISABLE_RULE"|"MANUAL_REVIEW"
+               - "confidence": "high"|"medium"|"low"
+            """;
+
+    private RecheckVerdict parseRecheck(String content) throws Exception {
+        String s = content.trim();
+        int l = s.indexOf('{');
+        int r = s.lastIndexOf('}');
+        if (l < 0 || r <= l) {
+            return null;
+        }
+        return mapper.readValue(s.substring(l, r + 1), RecheckVerdict.class);
     }
 
     private Optional<LlmReview> parseReview(String content) throws Exception {

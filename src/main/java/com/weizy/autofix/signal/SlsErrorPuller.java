@@ -159,7 +159,11 @@ public class SlsErrorPuller {
         return events;
     }
 
-    private List<ErrorEvent> pullLogstore(String logstore, long fromSec, long toSec) throws LogException {
+    /**
+     * 拉取单个 logstore 的 ERROR 事件。
+     * public: 豁免工单定向复查(RecheckService)只扫目标工单所属服务, 不全量拉所有 logstore。
+     */
+    public List<ErrorEvent> pullLogstore(String logstore, long fromSec, long toSec) throws LogException {
         List<ErrorEvent> events = new ArrayList<>();
         // 分页拉取
         int offset = 0;

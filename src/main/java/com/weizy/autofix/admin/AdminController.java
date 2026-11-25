@@ -15,6 +15,7 @@ import com.weizy.autofix.mcp.LingluMcpClient;
 import com.weizy.autofix.patch.WorktreeContext;
 import com.weizy.autofix.patch.WorktreeManager;
 import com.weizy.autofix.replay.PatchReplayService;
+import com.weizy.autofix.replay.RecheckService;
 import com.weizy.autofix.report.ReportWriter;
 import com.weizy.autofix.review.ReviewPipeline;
 import com.weizy.autofix.review.RoundResult;
@@ -72,6 +73,7 @@ public class AdminController {
     private final PatternCaseStore cases;
     private final ReportWriter reportWriter;
     private final PatchReplayService replayService;
+    private final RecheckService recheckService;
     private final LingluMcpClient mcp;
 
     /**
@@ -586,6 +588,39 @@ public class AdminController {
         out.put("snapshotPath", r.snapshotPath());
         out.put("elapsedMs", r.elapsedMs());
         out.put("boundary", "强制 dry-run: 未推卡片/未建分支/未提 MR/未写台账 patch 列/未记 pattern_case");
+        return out;
+    }
+
+    /**
+     * 豁免工单定向复查: 对指定历史工单重新扫描最近日志 + 当前代码, 判断是否已被别人修复。
+     *
+     * 与 patch-replay 的区别: replay 重放历史证据并试补丁, 不拉新日志;
+     * 本端点按 window 重扫目标服务日志, 只给"是否仍在/是否已修"的结论与建议。
+     * 边界: 不写台账、不改状态、不停用豁免规则、不推卡片、不建分支、不提 MR。
+     *
+     * @param afNos    逗号分隔工单号, 单次最多 5 条
+     * @param window   时间窗, 形如 7d/24h/30m, 默认 7d, 上限 30d
+     * @param diagnose true(默认)额外调 LLM 做当前代码判定; false 只给日志扫描结论(零 token)
+     */
+    @PostMapping("/recheck")
+    public Map<String, Object> recheck(@RequestParam(name = "afNos") String afNos,
+                                       @RequestParam(name = "window", defaultValue = "7d") String window,
+                                       @RequestParam(name = "diagnose", defaultValue = "true") boolean diagnose) {
+        List<String> ids = Arrays.stream(afNos.split(","))
+                .map(String::trim).filter(s -> !s.isEmpty()).distinct().toList();
+        RecheckService.RecheckBatch batch = recheckService.recheck(ids, window, diagnose);
+        log.info("定向复查: outcome={} window={} count={} diagnose={}",
+                batch.outcome(), window, batch.count(), diagnose);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("outcome", batch.outcome());
+        out.put("window", batch.window());
+        out.put("count", batch.count());
+        out.put("diagnose", diagnose);
+        out.put("boundary", batch.boundary());
+        if (batch.error() != null) {
+            out.put("error", batch.error());
+        }
+        out.put("results", batch.results());
         return out;
     }
 

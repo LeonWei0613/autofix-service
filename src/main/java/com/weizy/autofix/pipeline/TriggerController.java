@@ -38,7 +38,7 @@ public class TriggerController {
         return puller.probeQueries(to - 8 * 3600, to);
     }
 
-    /** LLM 链路自检: 验证百炼 endpoint/key/model, 不依赖 SLS */
+    /** LLM 链路自检: 验证 token plan 网关 endpoint/key/model, 不依赖 SLS */
     @PostMapping("/test/llm")
     public Map<String, Object> testLlm() {
         java.util.Optional<String> r = llmClient.ping();
@@ -54,7 +54,7 @@ public class TriggerController {
     public Map<String, Object> testCard() {
         String demo = "### AutoFix 链路自检\n\n**时间**: "
                 + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
-                + "\n\n看到这条消息说明 webhook 与加签配置正确。\n\n等 SLS AK 与百炼 key 填入后, 调 POST /run/now 触发全链路。";
+                + "\n\n看到这条消息说明 webhook 与加签配置正确。\n\n等 SLS AK 与 LLM key 填入后, 调 POST /run/now 触发全链路。";
         boolean ok = cardSender.send(demo);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("sent", ok);
