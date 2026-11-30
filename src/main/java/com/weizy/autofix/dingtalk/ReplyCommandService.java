@@ -14,6 +14,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 /**
@@ -35,6 +36,9 @@ public class ReplyCommandService {
         if (intent.action() == Action.HELP || intent.action() == Action.UNKNOWN) {
             return helpText();
         }
+        if (intent.action() == Action.PENDING_RELEASE) {
+            return pendingRelease();
+        }
         if (intent.action() == Action.SERVICE_EXEMPT) {
             return serviceExempt(intent.target());
         }
@@ -51,6 +55,7 @@ public class ReplyCommandService {
         return switch (intent.action()) {
             case EXEMPT -> doExempt(r, intent.note());
             case RESOLVED -> doStatus(r, ResolveStatus.RESOLVED, intent.note());
+            case DEPLOYED -> doDeployed(afNo);
             case FIXING -> doStatus(r, ResolveStatus.FIXING, intent.note());
             case IGNORED -> doStatus(r, ResolveStatus.IGNORED, intent.note());
             case WONTFIX -> doStatus(r, ResolveStatus.WONTFIX, intent.note());
@@ -143,6 +148,45 @@ public class ReplyCommandService {
         return "✅ 已豁免 " + service + " 的 " + count + " 条工单(沉淀 LOCATION 规则)。";
     }
 
+    private String doDeployed(String afNo) {
+        boolean ok = ledger.markDeployed(afNo);
+        if (!ok) {
+            return "❌ 部署标记失败, 请重试。";
+        }
+        return "✅ 已标记 " + afNo + " 部署到生产。\n" +
+                "进入生产观测期: 72h 无复现→SILENT→7天→RESOLVED 自动闭环。";
+    }
+
+    private String pendingRelease() {
+        List<FixRecordStore.PendingProduction> items = ledger.pendingProduction();
+        if (items.isEmpty()) {
+            return "当前无待上线工单。";
+        }
+        // 按服务分组
+        Map<String, List<FixRecordStore.PendingProduction>> byService = new java.util.LinkedHashMap<>();
+        for (FixRecordStore.PendingProduction p : items) {
+            byService.computeIfAbsent(p.service(), k -> new java.util.ArrayList<>()).add(p);
+        }
+        StringBuilder sb = new StringBuilder("【待上线清单】");
+        sb.append(items.size()).append(" 条\n\n");
+        byService.forEach((svc, list) -> {
+            sb.append("📁 ").append(svc).append(" (").append(list.size()).append("条)\n");
+            for (FixRecordStore.PendingProduction p : list) {
+                sb.append("  · ").append(p.afNo());
+                if (p.branchName() != null) {
+                    sb.append(" → ").append(p.branchName());
+                }
+                if (p.mrCreated()) {
+                    sb.append(" [MR已建]");
+                }
+                sb.append(" [").append(p.resolveStatus()).append("]\n");
+            }
+            sb.append("\n");
+        });
+        sb.append("上线后回复: 已上线 AF-xxx 进入观测期。");
+        return sb.toString();
+    }
+
     private String helpText() {
         return """
                 AutoFix 群消息命令:
@@ -152,6 +196,8 @@ public class ReplyCommandService {
                 · 复查 AF-xxx [7d] — 重扫最近日志+代码判定
                 · 处理中 AF-xxx — 标记 FIXING
                 · 误报 AF-xxx — 标记 IGNORED
+                · 已上线 AF-xxx — 标记已部署生产, 进入观测期
+                · 待上线 — 显示待发布清单(按服务分组)
                 · 工程豁免 <服务名> — 批量豁免该服务工单
                 · 帮助 — 显示本提示
                 所有命令需 @机器人 发送。""";

@@ -71,6 +71,19 @@ class ReplyIntentParserTest {
     }
 
     @Test
+    void deployed() {
+        Intent i = ReplyIntentParser.parse("已上线 AF-20261130-593");
+        assertEquals(Action.DEPLOYED, i.action());
+        assertEquals("AF-20261130-593", i.afNo());
+    }
+
+    @Test
+    void pendingRelease() {
+        assertEquals(Action.PENDING_RELEASE, ReplyIntentParser.parse("待上线").action());
+        assertEquals(Action.PENDING_RELEASE, ReplyIntentParser.parse("上线清单").action());
+    }
+
+    @Test
     void missingAfNoStillParsesAction() {
         Intent i = ReplyIntentParser.parse("豁免");
         assertEquals(Action.EXEMPT, i.action());

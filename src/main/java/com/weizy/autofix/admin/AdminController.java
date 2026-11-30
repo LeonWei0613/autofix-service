@@ -692,6 +692,49 @@ public class AdminController {
     }
 
     /**
+     * 标记修复已部署到生产(人确认后调用): 写入 deployed_at, 之后由既有 SILENT→RESOLVED 自动闭环。
+     * 与 /status?to=RESOLVED 的区别: deployed 只确认"代码上了生产", 不直接判"问题已修好"——
+     * 好不好由后续日志观测决定(72h 无复现→SILENT→7天→RESOLVED)。
+     */
+    @PostMapping("/{afNo}/deployed")
+    public Map<String, Object> deployed(@PathVariable String afNo) {
+        Optional<FixRecord> rec = ledger.byAfNo(afNo);
+        if (rec.isEmpty()) {
+            return error("找不到工单 " + afNo, "提示", "先 GET /admin/ledger 看看有哪些");
+        }
+        boolean ok = ledger.markDeployed(afNo);
+        log.info("工单 {} 标记已部署生产", afNo);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("afNo", afNo);
+        out.put("deployed", ok);
+        out.put("status", rec.get().status().name());
+        out.put("hint", "已进入生产观测期: 72h 无复现→SILENT→7天→RESOLVED 自动闭环");
+        return out;
+    }
+
+    /** 上线待发布清单: 有 fix 分支/MR 但尚未部署生产的工单(按服务分组, 供流水线选分支) */
+    @GetMapping("/pending-release")
+    public Map<String, Object> pendingRelease() {
+        List<FixRecordStore.PendingProduction> items = ledger.pendingProduction();
+        Map<String, List<Map<String, Object>>> byService = new LinkedHashMap<>();
+        for (FixRecordStore.PendingProduction p : items) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("afNo", p.afNo());
+            m.put("branch", p.branchName());
+            m.put("mr", p.mrUrl());
+            m.put("mrCreated", p.mrCreated());
+            m.put("status", p.resolveStatus());
+            m.put("waitingSince", p.updatedAt());
+            byService.computeIfAbsent(p.service(), k -> new ArrayList<>()).add(m);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("count", items.size());
+        out.put("services", byService);
+        out.put("hint", "按 service 分组; 在流水线选对应 fix 分支发布生产; 部署后 POST /admin/{afNo}/deployed 进入观测期");
+        return out;
+    }
+
+    /**
      * 标记 MR 已人工合入(V2.2 闭环终点): 台账记 merged_by + 工单标 RESOLVED。
      * 合入人必须可追溯——回滚追责与 V2.3 免审准入的人工合入率统计都要用。
      */

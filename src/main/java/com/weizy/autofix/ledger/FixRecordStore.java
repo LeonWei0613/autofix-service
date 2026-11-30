@@ -190,6 +190,8 @@ public class FixRecordStore {
                 // 问题级分级档位(T1_AUTO/T2_REVIEW/T3_ALERT): 诊断阶段判定, 与 resolve_status 正交。
                 // 老行/未进分级评估的行为 NULL —— NULL 即"未评定", 与具体档位区分开
                 {"tier", "TEXT"},
+                // 生产部署时间: 人调 /deployed 确认后写入。NULL = 尚未上生产(待上线清单成员)
+                {"deployed_at", "INTEGER DEFAULT 0"},
         };
         try (Statement st = c.createStatement()) {
             for (String[] a : adds) {
@@ -381,6 +383,71 @@ public class FixRecordStore {
         } catch (Exception ex) {
             log.error("分级档位查询失败 {}: {}", afNo, ex.getMessage());
             return Optional.empty();
+        }
+    }
+
+    /** 标记修复已部署到生产(人确认后调用): 写入 deployed_at, 之后由既有 SILENT→RESOLVED 自动闭环 */
+    public boolean markDeployed(String afNo) {
+        String sql = "UPDATE fix_record SET deployed_at=?, updated_at=? WHERE af_no=?";
+        long now = System.currentTimeMillis() / 1000;
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setLong(1, now);
+            ps.setLong(2, now);
+            ps.setString(3, afNo);
+            return ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("部署标记失败 {}: {}", afNo, ex.getMessage());
+            return false;
+        }
+    }
+
+    /** 部署时间查询; 未部署返回 0 */
+    public long deployedAt(String afNo) {
+        String sql = "SELECT COALESCE(deployed_at,0) FROM fix_record WHERE af_no=? LIMIT 1";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, afNo);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0;
+            }
+        } catch (Exception ex) {
+            log.error("部署时间查询失败 {}: {}", afNo, ex.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * 上线待发布清单: 有 fix 分支或 MR 但尚未部署生产的工单(人上线时选分支的参考)。
+     * 含 FIXING(修完等上线) 和 RESOLVED(代码已好但按保守规则仍在观测)。
+     * 不含已标 deployed_at 的(它们进入"已上线观测中"状态, 由 SILENT→RESOLVED 自动闭环)。
+     */
+    public List<PendingProduction> pendingProduction() {
+        String sql = "SELECT af_no, service, branch_name, mr_url, resolve_status, " +
+                "COALESCE(deployed_at,0) AS deployed, updated_at, mr_url IS NOT NULL AND mr_url <> '' AS has_mr " +
+                "FROM fix_record " +
+                "WHERE (branch_name IS NOT NULL AND branch_name <> '' OR has_mr) " +
+                "AND COALESCE(deployed_at,0) = 0 " +
+                "AND resolve_status IN ('FIXING','RESOLVED') " +
+                "ORDER BY service, updated_at ASC";
+        List<PendingProduction> out = new ArrayList<>();
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                out.add(new PendingProduction(rs.getString("af_no"), rs.getString("service"),
+                        rs.getString("branch_name"), rs.getString("mr_url"),
+                        rs.getString("resolve_status"), rs.getLong("updated_at")));
+            }
+        } catch (Exception ex) {
+            log.error("待上线清单查询失败: {}", ex.getMessage());
+        }
+        return out;
+    }
+
+    /** 一条待上线的工单(按服务分组后给人选分支) */
+    public record PendingProduction(String afNo, String service, String branchName,
+                                    String mrUrl, String resolveStatus, long updatedAt) {
+
+        public boolean mrCreated() {
+            return mrUrl != null && !mrUrl.isBlank();
         }
     }
 

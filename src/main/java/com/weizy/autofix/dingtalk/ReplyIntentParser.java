@@ -22,7 +22,7 @@ public final class ReplyIntentParser {
 
     public enum Action {
         EXEMPT, RESOLVED, FIXING, IGNORED, WONTFIX,
-        DELIVER, RECHECK, SERVICE_EXEMPT, HELP, UNKNOWN
+        DELIVER, RECHECK, SERVICE_EXEMPT, DEPLOYED, PENDING_RELEASE, HELP, UNKNOWN
     }
 
     /**
@@ -35,7 +35,8 @@ public final class ReplyIntentParser {
     public record Intent(Action action, String afNo, String target, String note, String window) {
 
         public boolean needsAfNo() {
-            return action != Action.HELP && action != Action.SERVICE_EXEMPT && action != Action.UNKNOWN;
+            return action != Action.HELP && action != Action.SERVICE_EXEMPT
+                    && action != Action.PENDING_RELEASE && action != Action.UNKNOWN;
         }
     }
 
@@ -54,6 +55,11 @@ public final class ReplyIntentParser {
             return new Intent(Action.HELP, null, null, null, "7d");
         }
 
+        // 待上线清单
+        if (lower.contains("待上线") || lower.contains("pending") || lower.contains("上线清单") || lower.contains("发布清单")) {
+            return new Intent(Action.PENDING_RELEASE, null, null, null, "7d");
+        }
+
         // 提取 AF 号
         Matcher afM = AF_NO.matcher(s);
         String afNo = afM.find() ? afM.group() : null;
@@ -68,6 +74,8 @@ public final class ReplyIntentParser {
         Action action = Action.UNKNOWN;
         if (lower.contains("豁免") || lower.contains("不治理") || lower.contains("exempt")) {
             action = Action.EXEMPT;
+        } else if (lower.contains("已上线") || lower.contains("已发布") || lower.contains("已部署") || lower.contains("deployed")) {
+            action = Action.DEPLOYED;
         } else if (lower.contains("已解决") || lower.contains("修好了") || lower.contains("修复了") || lower.contains("resolved")) {
             action = Action.RESOLVED;
         } else if (lower.contains("直接修") || lower.contains("修复") || lower.contains("交付") || lower.contains("deliver")) {
