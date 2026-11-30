@@ -29,6 +29,9 @@ public enum LlmStage {
     /** 豁免工单定向复查(RecheckService): 判断历史问题当前是否仍在, 不产出补丁 */
     RECHECK("复查"),
 
+    /** 复现测试生成(ReproductionVerifier): 写一个修复前红/修复后绿的 JUnit 测试 */
+    REPRODUCE("复现"),
+
     /** 链路自检(/test/llm, 极短 prompt, 不计入任务) */
     PING("自检");
 

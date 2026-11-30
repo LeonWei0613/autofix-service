@@ -33,6 +33,14 @@ public class DiagnosisPromptBuilder {
                - "anti_regression": string, 防扩散策略: 怎么验证修复不引入新问题、
                  同类隐患还有哪些潜在点位(中文, 80字内)
                - "confidence": "high"|"medium"|"low" (依据证据充分度自评)
+               - "category": 问题类别, 用于自动修复分级判定, 只能取以下之一:
+                 "NPE"(空指针/缺判空, 防御性修复) | "LOGIC"(条件反了/边界错/缺去重/类型转换遗漏等单点逻辑缺陷) |
+                 "CONTRACT"(根因涉及远程调用方/被调方隐含契约, 本地无法独立判断) |
+                 "CONCURRENCY"(并发竞态/异步时序/多条件分支, 难以快速定位) |
+                 "BUSINESS"(修复取决于业务规则: 金额精度取舍/状态机流转条件, 需业务 owner 确认) |
+                 "SECURITY"(鉴权绕过/加密逻辑/密钥Token处理等安全敏感) |
+                 "DATA"(表结构变更DDL/存量数据回刷等不可逆操作) | "UNKNOWN"(无法归类)。
+                 拿不准时宁可给 CONTRACT/CONCURRENCY/BUSINESS/UNKNOWN, 不要为了走自动修复而硬填 NPE/LOGIC。
                - "summary": string, 一句话结论(30字内)
                - "patch": string, 首选修复的 **unified diff**(由 git apply 直接消费, 格式契约见第 7 条);
                  没有把握给出可应用的 diff 时填**空字符串**(退化为"只出诊断"), 禁止用自然语言或裸代码片段占位——

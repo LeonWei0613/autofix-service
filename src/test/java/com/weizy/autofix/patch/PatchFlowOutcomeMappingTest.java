@@ -10,6 +10,7 @@ import com.weizy.autofix.ledger.PatternCaseStore;
 import com.weizy.autofix.llm.LlmDiagnosis;
 import com.weizy.autofix.pipeline.GradingDecider;
 import com.weizy.autofix.report.ReportWriter;
+import com.weizy.autofix.review.ReproductionVerifier;
 import com.weizy.autofix.review.ReviewPipeline;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -71,6 +72,7 @@ class PatchFlowOutcomeMappingTest {
     // 不 stub: Mockito 对 Optional 返回类型默认给 empty、对 String 给 null,
     // 恰好等价于"没重试过", 于是本类原有的 ABORTED 断言逐字保持成立
     private final PatchFormatFixer formatFixer = mock(PatchFormatFixer.class);
+    private final ReproductionVerifier reproduction = mock(ReproductionVerifier.class);
 
     private PatchFlow flow;
 
@@ -85,7 +87,7 @@ class PatchFlowOutcomeMappingTest {
         when(worktrees.ensure(anyString(), anyString(), any())).thenReturn(Path.of("/tmp/autofix-wt/svc"));
         when(applier.apply(any(), anyString())).thenReturn(null);
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
-                branches, mrPublisher, ledger, cases, reportWriter, notifier, formatFixer);
+                branches, mrPublisher, ledger, cases, reportWriter, notifier, formatFixer, reproduction);
     }
 
     private void stubReview(ReviewPipeline.ReviewStatus status, String reason) {

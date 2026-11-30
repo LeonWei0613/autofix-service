@@ -470,6 +470,7 @@ public class AdminController {
         m.put("confidence", r.confidence());
         m.put("note", r.note());
         m.put("reportPath", r.reportPath());
+        m.put("tier", ledger.tierOf(afNo).orElse(null));
         m.put("patch", ledger.patchInfo(afNo).orElse(null));
         return m;
     }

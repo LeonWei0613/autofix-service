@@ -187,6 +187,9 @@ public class FixRecordStore {
                 {"merged_by", "TEXT"},            // human / autofix(V2.3 自动合入才会有 autofix)
                 {"reverted", "INTEGER DEFAULT 0"},
                 {"revert_of", "TEXT"},             // 被回滚工单的 af_no, 防回滚动作自己再开单死循环
+                // 问题级分级档位(T1_AUTO/T2_REVIEW/T3_ALERT): 诊断阶段判定, 与 resolve_status 正交。
+                // 老行/未进分级评估的行为 NULL —— NULL 即"未评定", 与具体档位区分开
+                {"tier", "TEXT"},
         };
         try (Statement st = c.createStatement()) {
             for (String[] a : adds) {
@@ -341,6 +344,42 @@ public class FixRecordStore {
             }
         } catch (Exception ex) {
             log.error("补丁执行信息查询失败 {}: {}", afNo, ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 回写问题级分级档位(诊断阶段判定后)。独立于 FixRecord 主记录: 与 PatchInfo 同模式,
+     * 大多数消费方(去重/状态机/日报)不需要这列, 硬塞进 record 会让每个构造点背上噪音。
+     * NULL 语义: 未进分级评估(预算耗尽/白名单外/无诊断)。
+     */
+    public boolean updateTier(String afNo, String tier) {
+        String sql = "UPDATE fix_record SET tier=?, updated_at=? WHERE af_no=?";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, tier);
+            ps.setLong(2, System.currentTimeMillis() / 1000);
+            ps.setString(3, afNo);
+            return ps.executeUpdate() > 0;
+        } catch (Exception ex) {
+            log.error("分级档位回写失败 {}: {}", afNo, ex.getMessage());
+            return false;
+        }
+    }
+
+    /** 按工单号查分级档位; 未评定返回 empty */
+    public Optional<String> tierOf(String afNo) {
+        String sql = "SELECT tier FROM fix_record WHERE af_no=? LIMIT 1";
+        try (Connection c = open(); PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, afNo);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                String t = rs.getString("tier");
+                return t == null || t.isBlank() ? Optional.empty() : Optional.of(t);
+            }
+        } catch (Exception ex) {
+            log.error("分级档位查询失败 {}: {}", afNo, ex.getMessage());
             return Optional.empty();
         }
     }

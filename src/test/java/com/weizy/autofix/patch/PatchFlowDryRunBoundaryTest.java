@@ -10,6 +10,7 @@ import com.weizy.autofix.ledger.PatternCaseStore;
 import com.weizy.autofix.llm.LlmDiagnosis;
 import com.weizy.autofix.pipeline.GradingDecider;
 import com.weizy.autofix.report.ReportWriter;
+import com.weizy.autofix.review.ReproductionVerifier;
 import com.weizy.autofix.review.ReviewPipeline;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -62,6 +63,7 @@ class PatchFlowDryRunBoundaryTest {
     private final DeliveryNotifier notifier = mock(DeliveryNotifier.class);
     // 不 stub: 默认的 empty/null 等价于"没重试过", 不影响本类钉的 dry-run 边界
     private final PatchFormatFixer formatFixer = mock(PatchFormatFixer.class);
+    private final ReproductionVerifier reproduction = mock(ReproductionVerifier.class);
 
     private PatchFlow flow;
 
@@ -81,7 +83,7 @@ class PatchFlowDryRunBoundaryTest {
         when(reviewPipeline.review(any(), anyInt(), anyInt())).thenReturn(new ReviewPipeline.ReviewOutcome(
                 ReviewPipeline.ReviewStatus.PASSED, 2, List.of("compile✓"), DIFF, null));
         flow = new PatchFlow(props, grading, generator, applier, worktrees, reviewPipeline,
-                branches, mrPublisher, ledger, cases, reportWriter, notifier, formatFixer);
+                branches, mrPublisher, ledger, cases, reportWriter, notifier, formatFixer, reproduction);
     }
 
     private LlmDiagnosis diagnosis() {

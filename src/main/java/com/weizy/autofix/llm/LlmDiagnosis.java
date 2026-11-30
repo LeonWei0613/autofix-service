@@ -29,6 +29,11 @@ public class LlmDiagnosis {
     private String antiRegression;
     /** high | medium | low */
     private String confidence;
+    /**
+     * 问题类别(分级判定信号): NPE | LOGIC | CONTRACT | CONCURRENCY | BUSINESS | SECURITY | DATA | UNKNOWN。
+     * 向后兼容: 旧报告/模型未输出该字段时为 null, categoryLabel() 回落 UNKNOWN(保守转人工)。
+     */
+    private String category;
     private String summary;
     /**
      * 首选修复的 unified diff(V2.2 PatchGenerator 的输入; 格式契约见 system prompt 第 7 条)。
@@ -66,6 +71,21 @@ public class LlmDiagnosis {
      */
     public boolean patchReady() {
         return !"low".equals(confidenceLabel());
+    }
+
+    /**
+     * 类别归一化: 大写去空白; 不在已知集合内一律回落 UNKNOWN。
+     * UNKNOWN 是保守默认——分级器对未知类别不自动交付(宁可误降不可误放)。
+     */
+    public String categoryLabel() {
+        if (category == null || category.isBlank()) {
+            return "UNKNOWN";
+        }
+        String c = category.trim().toUpperCase(Locale.ROOT);
+        return switch (c) {
+            case "NPE", "LOGIC", "CONTRACT", "CONCURRENCY", "BUSINESS", "SECURITY", "DATA" -> c;
+            default -> "UNKNOWN";
+        };
     }
 
     public String confidenceLabel() {

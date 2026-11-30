@@ -382,10 +382,49 @@ autofix:
   grading:
     # 敏感路径片段(逗号分隔): 命中强制红线转人工。代码里另有一份**硬编码底线**
     # 不可配置删除——配置可扩不可缩(方案决策 2)
-    sensitive-packages: "pay,refund,price,fee,balance,account,trade,bill,invoice,auth,login,token,session,credential,secret,prescribe,diagnosis,recipe,medical,patient,transaction,lock,idempotent"
+    # 2026-11-30 收窄: 只守支付/资金 + 鉴权/安全。领域名(patient/medical等)不再一刀切,
+    # 复杂业务逻辑由 tier 的 category 降 T2 处理。配置可扩不可缩(硬编码底线永远生效)。
+    sensitive-packages: "pay,refund,price,fee,balance,account,trade,bill,invoice,auth,login,token,session,credential,secret"
     # 补丁半径双闸: 任一超限降级人工(SEMI)
     max-diff-lines: 80
     max-diff-files: 3
+
+  # ============ 问题级分级判定(诊断阶段, 生成补丁之前) ============
+  # 与 grading 的区别: grading 判补丁 diff 的性质(生成后), tier 判问题本身能不能自动修(生成前)。
+  # 三档: T1_AUTO 自动交付 / T2_REVIEW 人工核对 / T3_ALERT 仅告警。两道闸串联, 不替代下游红线与四门。
+  # 保守默认: 不确定信号一律往低档压(宁可误降不可误放)。
+  tier:
+    # 总开关: false 时不分级, 凡 patchReady 都按原逻辑尝试补丁链路(回滚开关)
+    enabled: true
+    # 自动交付(T1)要求的最低置信度: 低于此值一律 T2。confidence 是模型自评,
+    # 最终 PASSED 还要 lineVerified(客观信号)+四门全绿, 单靠它守不住门
+    auto-min-confidence: high
+    # 允许自动交付的类别白名单: 只有这些类别且高置信才 T1(防御性 NPE / 单点逻辑缺陷)
+    auto-categories: "NPE,LOGIC"
+    # 强制仅告警(T3)的类别: 安全/数据迁移不可逆, 连补丁都不生成
+    alert-categories: "SECURITY,DATA"
+    # 强制人工核对(T2)的类别: 契约/并发/业务语义/未知, 不自动交付
+    review-categories: "CONTRACT,CONCURRENCY,BUSINESS,UNKNOWN"
+    # 调用链业务帧深度超过此值视为复杂, 降 T2
+    max-call-chain-depth: 4
+    # T1 补丁半径预估上限(文件数/+行数): 诊断 patch 预估超过则降 T2(实际 diff 仍由 grading 复核)
+    auto-max-files: 2
+    auto-max-lines: 40
+    # 远程调用识别片段: 调用链/代码切片命中则判涉对端契约, 降 T2
+    remote-call-markers: "thrift,dubbo,reference,iface,thriftRpcClient"
+    # 公共模块/配置中心片段: 命中则影响范围不可评估, 升 T3(契约模块 -api/ -thrift/ .thrift 代码里另加)
+    public-module-markers: "xiaolu_common,common-constant,config_center,configcenter"
+
+  # ============ 复现先行门(可信度硬闸) ============
+  # T1 自动交付必须有"复现测试红→绿"客观证据: 生成复现测试 → 带修复跑绿 → 撤修复跑红 → 还原。
+  # 红绿由 mvn 实际执行判定, 不由 LLM 自评。对齐 TwinFix/SapFix 的 reproduce-before-fix + 独立验证。
+  reproduction:
+    # 总开关: false 时不跑复现门, 恢复原行为(回滚开关)
+    enabled: true
+    # 是否作为 T1 自动交付硬闸: true 时无红→绿证据则降级 T2 不自动交付(宁可误降不可误放)
+    required-for-auto: true
+    # 复现测试运行超时(秒): 复现门要跑两次 mvn(绿检+红检), 独立于 patch.test-timeout
+    test-timeout-seconds: 600
 
   # ============ MR 发布(V2.2) ============
   mr:

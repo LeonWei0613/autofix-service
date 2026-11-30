@@ -33,6 +33,8 @@ public class AutoFixProperties {
     private Report report = new Report();
     private Patch patch = new Patch();
     private Grading grading = new Grading();
+    private Tier tier = new Tier();
+    private Reproduction reproduction = new Reproduction();
     private Mr mr = new Mr();
     private Transiency transiency = new Transiency();
     private Pipeline pipeline = new Pipeline();
@@ -472,6 +474,58 @@ public class AutoFixProperties {
         private int maxDiffLines = 80;
         /** 补丁文件数超过该值降级人工 */
         private int maxDiffFiles = 3;
+    }
+
+    /**
+     * 问题级分级判定(诊断阶段, 生成补丁之前): 决定走自动交付 / 人工核对 / 仅告警。
+     *
+     * 与 {@link Grading} 的区别: Grading 判的是**补丁 diff 的性质**(生成后, 红线/半径),
+     * Tier 判的是**问题本身能不能自动修**(生成前, 类别/置信度/跨服务/敏感链路)。
+     * 两道闸串联: Tier 放行的问题, 其补丁仍要过 Grading 红线与 ReviewPipeline 四门。
+     *
+     * 保守默认: 任何不确定的信号都往低档压(宁可误降不可误放)。enabled=false 时
+     * 分级器返回 T1(等价于不分级), 恢复"凡 patchReady 都尝试补丁链路"的原行为。
+     */
+    @Data
+    public static class Tier {
+        /** 总开关: false 时不分级, 所有 patchReady 工单按原逻辑尝试补丁链路 */
+        private boolean enabled = true;
+        /** 自动交付(T1)要求的最低置信度: high/medium。低于此值一律 T2 */
+        private String autoMinConfidence = "high";
+        /** 允许自动交付的问题类别白名单(逗号分隔): 只有这些类别且高置信才 T1 */
+        private String autoCategories = "NPE,LOGIC";
+        /** 强制仅告警(T3)的类别: 安全/数据迁移不可逆, 连补丁都不生成 */
+        private String alertCategories = "SECURITY,DATA";
+        /** 强制人工核对(T2)的类别: 契约/并发/业务语义/未知, 不自动交付 */
+        private String reviewCategories = "CONTRACT,CONCURRENCY,BUSINESS,UNKNOWN";
+        /** 调用链业务帧深度超过此值视为复杂, 降 T2 */
+        private int maxCallChainDepth = 4;
+        /** T1 补丁半径预估上限(文件数): 诊断 patch 预估超过则降 T2 */
+        private int autoMaxFiles = 2;
+        /** T1 补丁半径预估上限(+行数): 诊断 patch 预估超过则降 T2 */
+        private int autoMaxLines = 40;
+        /** 远程调用识别片段(逗号分隔): 调用链/代码切片命中则判涉契约, 降 T2 */
+        private String remoteCallMarkers = "thrift,dubbo,reference,iface,thriftRpcClient";
+        /** 公共模块/配置中心片段(逗号分隔): 命中则影响范围不可评估, 升 T3 */
+        private String publicModuleMarkers = "xiaolu_common,common-constant,config_center,configcenter";
+    }
+
+    /**
+     * 复现先行门(可信度硬闸): T1 自动交付必须有"复现测试红→绿"的客观证据,
+     * 把"补丁对症"从模型自评升级为测试证明。对齐业界 TwinFix/SapFix 的
+     * "reproduce before fix + independent verification"。
+     *
+     * 证据链: 生成复现测试 → 带修复跑绿(green) → 撤掉修复跑红(red) → 还原修复。
+     * 红绿都由 mvn 实际执行判定, 不由 LLM 自评。无证据则 T1 降级 T2(不自动交付)。
+     */
+    @Data
+    public static class Reproduction {
+        /** 总开关: false 时不跑复现门, 恢复原行为(回滚开关) */
+        private boolean enabled = true;
+        /** 是否作为 T1 自动交付的硬闸: true 时无红→绿证据则降级 T2 不自动交付 */
+        private boolean requiredForAuto = true;
+        /** 复现测试运行超时(秒): 独立于 patch.test-timeout, 复现门要跑两次 mvn */
+        private int testTimeoutSeconds = 600;
     }
 
     /** MR 发布(V2.2): 无 API 凭证时降级为 push 分支 + 卡片贴链接 */

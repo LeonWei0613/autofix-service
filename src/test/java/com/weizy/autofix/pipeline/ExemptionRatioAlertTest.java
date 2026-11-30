@@ -78,7 +78,7 @@ class ExemptionRatioAlertTest {
     void setUp() {
         pipeline = new AutoFixPipeline(props, puller, aggregator, contextProvider, llmClient,
                 cardBuilder, cardSender, reportWriter, ledger, exemptions, patternMatcher,
-                patchFlow, transiency);
+                patchFlow, transiency, new AutoFixTierClassifier(props));
         props.getPatch().setMaxPerRun(0);
         props.getPipeline().setMaxDiagnosePerRun(10);
 

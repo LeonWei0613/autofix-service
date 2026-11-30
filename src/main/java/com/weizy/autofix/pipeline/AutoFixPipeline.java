@@ -61,6 +61,7 @@ public class AutoFixPipeline {
     private final PatternMatcher patternMatcher;
     private final PatchFlow patchFlow;
     private final TransiencyDetector transiency;
+    private final AutoFixTierClassifier tierClassifier;
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -472,14 +473,36 @@ public class AutoFixPipeline {
                 diagnosis.map(LlmDiagnosis::patchReady).orElse(false))) {
             return null;
         }
+        // 问题级分级(诊断阶段, 生成补丁之前): 决定自动交付 / 人工核对 / 仅告警。
+        // 这是附加闸, 不替代下游 GradingDecider(diff 红线)与 ReviewPipeline(四门)。
+        AutoFixTierClassifier.TierDecision tier =
+                tierClassifier.classify(diagnosis.orElse(null), ctx, agg, pattern);
+        log.info("[{}] 分级判定: {} · {} ({})", afNo, tier.tier(), tier.tier().label(), tier.reasonText());
+        if (!dryRun) {
+            ledger.updateTier(afNo, tier.tier().name());
+        }
+        // T3 仅告警: 连补丁都不生成(含试跑——安全/敏感问题不该产出任何补丁)
+        if (!tier.patchAllowed()) {
+            reportWriter.appendSection(afNo, dryRun, tierSection(tier, "仅告警: 不生成补丁"));
+            return null;
+        }
+        // T2 人工核对: 真实轮不自动交付(人确认后走 patch-replay/patch-deliver);
+        // 试跑是验证不是交付, 仍允许跑 dry-run 补丁链路以验证生成/审查段
+        if (!tier.autoDeliver() && !dryRun) {
+            reportWriter.appendSection(afNo, dryRun, tierSection(tier, "待人工确认: 不自动交付补丁"));
+            return null;
+        }
         String repoPath = ctx.getRepoPath() != null && !ctx.getRepoPath().isBlank()
                 ? ctx.getRepoPath() : props.getRepos().get(service);
         try {
             // lineVerified 直接取上下文算好的客观值: 它是 PASSED 的必要条件之一,
             // 不能默认 true(那等于拆掉客观闸), 也不能在这里重算(与诊断用的基线会不一致)
+            // 复现先行门硬闸: 仅真实轮的 T1 自动交付要求红→绿证据; 试跑/人工/T2/T3 不要求
+            boolean requireRepro = !dryRun && tier.autoDeliver()
+                    && props.getReproduction().isEnabled() && props.getReproduction().isRequiredForAuto();
             PatchFlow.PatchFlowResult r = patchFlow.run(afNo, service,
                     repoPath == null ? null : Path.of(repoPath),
-                    diagnosis.get().getPatch(), pattern, diagnosis.get(), ctx.isLineVerified(), dryRun);
+                    diagnosis.get().getPatch(), pattern, diagnosis.get(), ctx.isLineVerified(), dryRun, requireRepro);
             // 试跑不写台账: 试跑 afNo 不在 fix_record 里, update 匹配 0 行虽无害但意图混乱
             if (!dryRun) {
                 ledger.updatePatchInfo(afNo, r.mode(), r.branchName(), r.mrUrl(), r.reviewRounds());
@@ -489,6 +512,17 @@ public class AutoFixPipeline {
             log.error("[{}] 补丁链路异常(不阻断工单): {}", afNo, ex.getMessage(), ex);
             return null;
         }
+    }
+
+    /** 分级判定报告小节: 档位/路径/依据都进报告, 人必须能回答"为什么这条走这个路径" */
+    private String tierSection(AutoFixTierClassifier.TierDecision tier, String action) {
+        return "\n## 问题级分级判定(" + tier.tier() + ")\n\n"
+                + "- 档位: " + tier.tier() + " (" + tier.tier().label() + ")\n"
+                + "- 交付路径: " + tier.tier().path() + "\n"
+                + "- 本次动作: " + action + "\n"
+                + "- 判定依据: " + tier.reasonText() + "\n"
+                + "- 说明: 分级是诊断阶段附加闸; T1 补丁仍须过 diff 红线(GradingDecider)与四门审查(ReviewPipeline),"
+                + " T2 人工确认走 patch-replay/patch-deliver, T3 仅告警。\n";
     }
 
     /**

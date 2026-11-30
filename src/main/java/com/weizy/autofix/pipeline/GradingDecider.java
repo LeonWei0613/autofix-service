@@ -1,5 +1,6 @@
 package com.weizy.autofix.pipeline;
 
+import com.weizy.autofix.common.SensitivePathMatcher;
 import com.weizy.autofix.config.AutoFixProperties;
 import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.patch.PatchGenerator;
@@ -110,60 +111,12 @@ public class GradingDecider {
         return new Grade("SEMI", List.of());
     }
 
-    /** 敏感路径命中: 硬编码底线(不可配置删除) + grading.sensitive-packages(可扩) */
-    private String sensitiveHit(List<String> files) {
-        // 硬编码底线: 这些片段在任何配置状态下都触发红线(方案决策 2)
-        List<String> hardline = List.of(
-                "pay", "refund", "price", "fee", "balance", "trade", "settle", "invoice",
-                "prescribe", "diagnosis", "recipe", "patient", "medical",
-                "auth", "login", "token", "credential", "secret", "password",
-                "transaction", "lock", "idempotent");
-        List<String> extra = split(props.getGrading().getSensitivePackages());
-        for (String f : files) {
-            String lower = f.toLowerCase(Locale.ROOT);
-            for (String frag : hardline) {
-                if (matchesFragment(lower, frag)) {
-                    return frag + "(硬编码底线) @ " + f;
-                }
-            }
-            for (String frag : extra) {
-                if (matchesFragment(lower, frag)) {
-                    return frag + "(配置清单) @ " + f;
-                }
-            }
-        }
-        return null;
-    }
-
     /**
-     * 片段匹配按路径段(斜杠/点分隔)而非裸 substring: "expire" 不该命中 "pay" 的子串,
-     * 但 "PaymentService.java" 的段 "paymentservice" 应命中 "pay"。
+     * 敏感路径命中: 委托共享的 {@link SensitivePathMatcher}(硬编码底线不可配置删除 +
+     * grading.sensitive-packages 可扩)。诊断阶段的 AutoFixTierClassifier 用同一份底线,
+     * 两处口径必须一致, 故底线只留一份。
      */
-    private boolean matchesFragment(String lowerPath, String frag) {
-        if (frag.isBlank()) {
-            return false;
-        }
-        String[] segments = lowerPath.split("[/._-]");
-        for (String seg : segments) {
-            if (seg.contains(frag)) {
-                return true;
-            }
-        }
-        // 文件名本身没命中时, 完整路径的驼峰转小写后也试一次(包名通常连写)
-        return lowerPath.replace('/', '.').contains(frag + ".");
-    }
-
-    private static List<String> split(String csv) {
-        List<String> out = new ArrayList<>();
-        if (csv == null || csv.isBlank()) {
-            return out;
-        }
-        for (String part : csv.split(",")) {
-            String p = part.strip().toLowerCase(Locale.ROOT);
-            if (!p.isEmpty()) {
-                out.add(p);
-            }
-        }
-        return out;
+    private String sensitiveHit(List<String> files) {
+        return SensitivePathMatcher.firstHit(files, props.getGrading().getSensitivePackages());
     }
 }

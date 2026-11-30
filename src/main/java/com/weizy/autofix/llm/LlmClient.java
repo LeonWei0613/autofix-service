@@ -217,6 +217,60 @@ public class LlmClient {
         }
     }
 
+    /**
+     * 复现测试生成(复现先行门): 写一个 JUnit 测试, 要求修复前跑红(复现 bug)、修复后跑绿。
+     * 测试坐标(路径/类名/包名)由 ReproductionVerifier 从补丁文件确定性推导, 模型只写测试代码,
+     * 不让模型选路径(选错模块会导致 mvn 跑不到)。返回剩围栏后的 Java 源码; 不合契约返回 empty。
+     */
+    public Optional<String> generateReproTest(LlmDiagnosis diagnosis, String patchText,
+                                              String targetSource, String testClass, String packageName) {
+        String key = props.getLlm().getApiKey();
+        if (key == null || key.isBlank()) {
+            log.warn("LLM key 未配置, 跳过复现测试生成");
+            return Optional.empty();
+        }
+        StringBuilder up = new StringBuilder();
+        up.append("## 任务\n写一个 JUnit 复现测试, 类名必须为 ").append(testClass)
+                .append(", 包名必须为 ").append(packageName).append("。\n");
+        up.append("要求: 该测试在**修复前**的代码上跑红(复现 bug), 在**修复后**跑绿。\n");
+        up.append("只输出一个完整可编译的 Java 测试文件(含 package/import/类体), 不要 markdown 围栏。\n\n");
+        up.append("## 原根因\n").append(diagnosis == null ? "(无)" : diagnosis.getRootCause()).append('\n');
+        if (diagnosis != null && diagnosis.getFixDefinition() != null) {
+            up.append("## 修复定义\n").append(diagnosis.getFixDefinition()).append('\n');
+        }
+        up.append("\n## 修复补丁(unified diff)\n```\n")
+                .append(SlsErrorPullerLite.truncate(patchText, 4000)).append("\n```\n");
+        up.append("\n## 被测类源码(修复后)\n```java\n")
+                .append(SlsErrorPullerLite.truncate(targetSource, 6000)).append("\n```\n");
+        try {
+            String content = chat(LlmStage.REPRODUCE, REPRO_SYSTEM_PROMPT, up.toString());
+            String code = com.weizy.autofix.patch.PatchGenerator.stripCodeFence(content).strip();
+            if (code.isBlank() || !code.contains(testClass) || !code.contains("@Test")) {
+                log.warn("复现测试不合契约(缺类名/@Test): {}", SlsErrorPullerLite.truncate(code, 200));
+                return Optional.empty();
+            }
+            return Optional.of(code);
+        } catch (Exception ex) {
+            log.error("复现测试生成调用失败: {}", ex.getMessage(), ex);
+            return Optional.empty();
+        }
+    }
+
+    private static final String REPRO_SYSTEM_PROMPT = """
+            你是一名资深 Java 测试工程师。你的任务是写一个**复现测试**: 它在修复前的代码上失败(红),
+            在修复后的代码上通过(绿)。这是验证"补丁真的修了这个 bug"的客观证据, 不是模型自评。
+
+            纪律:
+            1. 只输出一个完整可编译的 Java 文件: package 声明 + 必要 import + public 测试类 + @Test 方法。
+               不要 markdown 围栏, 不要任何解释文字。类名与包名必须与任务要求逐字一致。
+            2. 测试必须针对原根因构造输入: 修复前该输入触发异常/错误断言(红), 修复后正常(绿)。
+               例如 NPE: 传入修复前会空指针的 null/空值, 断言修复后不再抛异常或返回预期值。
+            3. 用 JUnit 5(org.junit.jupiter.api.Test/Assertions)。不要依赖 Spring 上下文/数据库/网络/
+               外部服务——复现测试必须是纯单元测试, 能独立跑起来。被测类用 new 构造, 依赖用 Mockito  mock。
+            4. 不要修改被测类源码, 不要写多个测试类, 不要写与根因无关的测试。
+            5. 若无法构造一个"修复前红/修复后绿"的纯单元测试(如依赖运行时环境), 输出空内容, 不要硬凑。
+            """;
+
     private static final String RECHECK_SYSTEM_PROMPT = """
             你是一名资深 Java 后端线上问题复查专家。你会收到一条历史豁免工单、最近时间窗内的日志扫描结果,
             以及从当前代码仓库提取的真实代码切片。你的任务不是重新诊断怎么修, 而是判断:

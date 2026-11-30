@@ -9,6 +9,7 @@ import com.weizy.autofix.ledger.FixRecordStore;
 import com.weizy.autofix.ledger.Pattern;
 import com.weizy.autofix.ledger.PatternCaseStore;
 import com.weizy.autofix.pipeline.GradingDecider;
+import com.weizy.autofix.review.ReproductionVerifier;
 import com.weizy.autofix.review.ReviewPipeline;
 import com.weizy.autofix.report.ReportWriter;
 import lombok.extern.slf4j.Slf4j;
@@ -45,12 +46,14 @@ public class PatchFlow {
     private final ReportWriter reportWriter;
     private final DeliveryNotifier notifier;
     private final PatchFormatFixer formatFixer;
+    private final ReproductionVerifier reproduction;
 
     public PatchFlow(AutoFixProperties props, GradingDecider grading, PatchGenerator generator,
                      PatchApplier applier, WorktreeManager worktrees, ReviewPipeline reviewPipeline,
                      GitBranchOperator branches, MrPublisher mrPublisher,
                      FixRecordStore ledger, PatternCaseStore cases, ReportWriter reportWriter,
-                     DeliveryNotifier notifier, PatchFormatFixer formatFixer) {
+                     DeliveryNotifier notifier, PatchFormatFixer formatFixer,
+                     ReproductionVerifier reproduction) {
         this.props = props;
         this.grading = grading;
         this.generator = generator;
@@ -64,6 +67,7 @@ public class PatchFlow {
         this.reportWriter = reportWriter;
         this.notifier = notifier;
         this.formatFixer = formatFixer;
+        this.reproduction = reproduction;
     }
 
     /**
@@ -111,6 +115,17 @@ public class PatchFlow {
     public PatchFlowResult run(String afNo, String service, Path repoPath,
                                String rawPatch, Optional<Pattern> pattern,
                                LlmDiagnosis diagnosis, boolean lineVerified, boolean pipelineDryRun) {
+        return run(afNo, service, repoPath, rawPatch, pattern, diagnosis, lineVerified, pipelineDryRun, false);
+    }
+
+    /**
+     * @param requireReproduction 复现先行门硬闸(仅 T1 自动交付路径传 true): 审查通过后还需
+     *                            复现测试红→绿客观证据, 无证据则降级不交付。人工交付/回放/试跑传 false。
+     */
+    public PatchFlowResult run(String afNo, String service, Path repoPath,
+                               String rawPatch, Optional<Pattern> pattern,
+                               LlmDiagnosis diagnosis, boolean lineVerified, boolean pipelineDryRun,
+                               boolean requireReproduction) {
         if (repoPath == null) {
             return done("SKIPPED", "仓库映射缺失(logstore " + service + " 无 repos 配置), 无法建 worktree");
         }
@@ -181,6 +196,28 @@ public class PatchFlow {
                 recordCase(pattern, afNo, patch, "REJECTED", pipelineDryRun);
             }
             return done(outcomeOf(review.status()), review.reason());
+        }
+
+        // ④.5 复现先行门(可信度硬闸): T1 自动交付必须有"复现测试红→绿"客观证据,
+        // 把"补丁对症"从模型自评升级为测试证明。用审查最终补丁(review.patch(), 可能经修订)
+        // 构造上下文, 保证红检撤销/还原与 worktree 实际状态一致。
+        if (requireReproduction) {
+            WorktreeContext reproCtx = new WorktreeContext(afNo, service, repoPath, worktree,
+                    review.patch(), diagnosis, lineVerified);
+            ReproductionVerifier.ReproductionResult repro = reproduction.verify(reproCtx);
+            String verdict = repro.verified() ? "通过" : repro.infraFailed() ? "判据失效" : "未通过";
+            appendReport(afNo, pipelineDryRun, renderSection("复现先行门(" + verdict + ")",
+                    List.of(repro.detail()),
+                    repro.testCode() == null ? List.of()
+                            : List.of("复现测试 " + repro.testClass() + ":\n" + repro.testCode())));
+            if (repro.infraFailed()) {
+                worktrees.remove(worktree, repoPath);
+                return done("INFRA_FAILED", "复现判据失效(无证据不放行): " + repro.detail());
+            }
+            if (!repro.verified()) {
+                worktrees.remove(worktree, repoPath);
+                return done("REPRO_FAILED", repro.detail());
+            }
         }
 
         // ⑤ dry-run 模式到此为止: 分支/MR 是"碰远端"的分界线。
@@ -349,6 +386,7 @@ public class PatchFlow {
                 case "MR_FALLBACK" -> "分支已推(MR 降级)";
                 case "PATCHED" -> "补丁通过审查(dry-run)";
                 case "REVIEW_FAILED" -> "审查未通过转人工";
+                case "REPRO_FAILED" -> "复现门未通过(降级人工)";
                 case "REDLINE" -> "红线终止(只出诊断)";
                 case "ABORTED" -> "补丁链路终止";
                 default -> note == null ? "跳过" : note;

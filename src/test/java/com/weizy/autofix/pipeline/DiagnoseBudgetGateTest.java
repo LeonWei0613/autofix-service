@@ -79,7 +79,7 @@ class DiagnoseBudgetGateTest {
     void setUp() {
         pipeline = new AutoFixPipeline(props, puller, aggregator, contextProvider, llmClient,
                 cardBuilder, cardSender, reportWriter, ledger, exemptions, patternMatcher,
-                patchFlow, transiency);
+                patchFlow, transiency, new AutoFixTierClassifier(props));
         // 补丁预算设 0 让 tryPatch 在第一个条件就短路: 本测试只关心诊断闸门,
         // 顺带避开 patchFlow 的一堆 stub(严格模式下多余 stub 会直接判失败)
         props.getPatch().setMaxPerRun(0);
