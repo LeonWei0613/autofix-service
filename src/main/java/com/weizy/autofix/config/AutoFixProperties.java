@@ -111,6 +111,21 @@ public class AutoFixProperties {
     public static class DingTalk {
         private String webhook = "";
         private String secret = "";
+        /** Stream 模式: 企业内部应用 AppKey(开放平台应用凭证页) */
+        private String appKey = "";
+        /** Stream 模式: 企业内部应用 AppSecret */
+        private String appSecret = "";
+        /** 机器人编码(通常等于 AppKey) */
+        private String robotCode = "";
+        /** Stream 入站开关: false 时不建长连接(不影响 webhook 出站) */
+        private boolean streamEnabled = false;
+        /** 会话白名单(逗号分隔 conversationId): 空=全部响应 */
+        private String allowedConversations = "";
+
+        public boolean streamConfigured() {
+            return streamEnabled && appKey != null && !appKey.isBlank()
+                    && appSecret != null && !appSecret.isBlank();
+        }
     }
 
     @Data

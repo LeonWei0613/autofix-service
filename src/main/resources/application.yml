@@ -190,6 +190,14 @@ autofix:
     # 群机器人 webhook + 加签密钥(SEC开头), 建好后填到 application-local.yml
     webhook: ${AUTOFIX_DINGTALK_WEBHOOK:}
     secret: ${AUTOFIX_DINGTALK_SECRET:}
+    # Stream 入站(企业内部机器人, 参考 linglu-assistant 已验证模式):
+    # app-key/app-secret 填 application-local.yml; stream-enabled=true 启用长连接收消息
+    app-key: ${AUTOFIX_DINGTALK_APP_KEY:}
+    app-secret: ${AUTOFIX_DINGTALK_APP_SECRET:}
+    robot-code: ${AUTOFIX_DINGTALK_ROBOT_CODE:}
+    stream-enabled: false
+    # 会话白名单(逗号分隔 conversationId): 空=全部响应
+    allowed-conversations: ""
 
   # ============ 工作目录(台账/报告/游标) ============
   workdir: /Users/weizy/.autofix
