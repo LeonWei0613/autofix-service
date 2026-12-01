@@ -14,7 +14,7 @@
 
 | 维度 | 实际能力 |
 |---|---|
-| 读 | SLS 生产日志、7 个被治理仓库的 git 对象、dgate 表元数据、linglu MCP |
+| 读 | SLS 生产日志、7 个被治理仓库的 git 对象、dgate 表元数据、MCP 工具服务 |
 | 写 | **会写**：隔离 worktree、`fix/AF-*` 与 `merge/AF-*` 分支、推送远端、创建 MR、钉钉卡片、本地 SQLite 台账 |
 | 不写 | 被治理仓库的**开发者工作副本**（全程只读，靠 worktree 物理隔离）、生产数据库、生产代码 |
 | 人工闸门 | MR 合并；`patch.mode=off/dry-run` 时连分支都不建 |
@@ -131,7 +131,7 @@ JAVA_HOME=<jdk21 路径> mvn test      # 328 例
 | `patch` | `mode`(off/dry-run/full)、`include-services`、`max-per-run`、`format-fix-attempts`、`max-review-rounds`、`min-green-rounds`、`apply-ignore-whitespace`、`java-home`、`worktree-root` |
 | `grading` | 敏感包清单（红线兜底清单**硬编码在代码里**，配置只能加严不能放开） |
 | `mr` | Codeup oapi v1 端点、`organization-id`、`api-token`、`target-branch`(恒 `b_merge`) |
-| `llm` / `mcp` / `dingtalk` / `dgate` | 模型、linglu MCP、群机器人、元数据 CLI |
+| `llm` / `mcp` / `dingtalk` / `dgate` | 模型、MCP 工具服务、群机器人、元数据 CLI |
 | `digest` / `report` / `dedup` / `git` / `mask` / `schedule` / `workdir` | 日报、报告、退避、git 引用与回退、脱敏、调度周期、运行时目录 |
 
 当前 `patch.mode` 在 local profile 里是 **`full` + `max-per-run: 0`** 的组合，这是刻意的：调度轮不自动出补丁，只有人工触发 `patch-deliver` 才会真建分支提 MR。

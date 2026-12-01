@@ -1,7 +1,7 @@
 package com.weizy.autofix.context;
 
 import com.weizy.autofix.config.AutoFixProperties;
-import com.weizy.autofix.mcp.LingluMcpClient;
+import com.weizy.autofix.mcp.McpToolClient;
 import com.weizy.autofix.signal.ErrorEvent;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -27,15 +27,15 @@ import java.util.regex.Pattern;
  * 只对有 logId 的错误生效: 定时任务/MQ 消费/Redis 订阅/异步线程池的 ERROR 无 logId
  * (见 SlsErrorPuller 的 query 注释), 那些场景直接跳过, 行为与接入前完全一致。
  *
- * 失败策略与 DgateMetaClient / LingluMcpClient 一致: 查不到就返回 empty, 绝不阻断诊断。
+ * 失败策略与 DgateMetaClient / McpToolClient 一致: 查不到就返回 empty, 绝不阻断诊断。
  */
 @Slf4j
 @Component
 public class RequestContextFetcher {
 
-    /** linglu 返回的首行: "# project/logstore 窗口 [...] query=... 共 N 条" */
+    /** MCP 返回的首行: "# project/logstore 窗口 [...] query=... 共 N 条" */
     private static final Pattern TOTAL = Pattern.compile("共\\s*(\\d+)\\s*条");
-    /** 原始日志的毫秒时间戳(linglu 自己加的行首前缀只到秒, 故带毫秒的必是原始时间) */
+    /** 原始日志的毫秒时间戳(MCP 服务自己加的行首前缀只到秒, 故带毫秒的必是原始时间) */
     private static final Pattern TS = Pattern.compile("(\\d{2}:\\d{2}:\\d{2}\\.\\d{3})");
     /** "[RequestFilter.java : 41]" */
     private static final Pattern LOC = Pattern.compile("\\[(\\w+\\.java)\\s*:\\s*(\\d+)\\]");
@@ -46,9 +46,9 @@ public class RequestContextFetcher {
     private static final Pattern PARAM = Pattern.compile("requestParam:(.*)$");
 
     private final AutoFixProperties props;
-    private final LingluMcpClient mcp;
+    private final McpToolClient mcp;
 
-    public RequestContextFetcher(AutoFixProperties props, LingluMcpClient mcp) {
+    public RequestContextFetcher(AutoFixProperties props, McpToolClient mcp) {
         this.props = props;
         this.mcp = mcp;
     }
@@ -78,7 +78,7 @@ public class RequestContextFetcher {
         // 时间窗以 ERROR 自身时间戳为锚: [begin] 在其之前秒级, [end] 在其之后
         String from = String.valueOf(Math.max(0, e.getTimestamp() - c.getWindowBeforeSeconds()));
         String to = String.valueOf(e.getTimestamp() + c.getWindowAfterSeconds());
-        Optional<String> raw = mcp.slsSearch(LingluMcpClient.SlsQuery.timeline(
+        Optional<String> raw = mcp.slsSearch(McpToolClient.SlsQuery.timeline(
                 e.getLogstore(), logId.trim(), from, to, c.getMaxLines()));
         long cost = System.currentTimeMillis() - t0;
         if (raw.isEmpty()) {
@@ -100,7 +100,7 @@ public class RequestContextFetcher {
     }
 
     /**
-     * 解析 linglu 的返回文本。包级可见以便单测直接喂真实样本。
+     * 解析 MCP 的返回文本。包级可见以便单测直接喂真实样本。
      *
      * @return null 表示没解析出任何可用行(一行日志都没匹配上)
      */

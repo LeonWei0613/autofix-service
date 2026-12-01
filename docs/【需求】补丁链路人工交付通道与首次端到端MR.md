@@ -22,7 +22,7 @@
 | MR 状态 | `TO_BE_MERGED` · `conflictCheckStatus=NO_CONFLICT` · `allRequirementsPass=true` · ahead 1 / behind 0 |
 | 分支 | `fix/AF-20261109-335`（← origin/master）+ `merge/AF-20261109-335`（← origin/b_merge，双基准对齐） |
 | 变更 | `DoctorBizServiceImpl.java` 1 文件 +6/-1 |
-| 提交作者 | `autofix-bot <autofix@xiaoluyy.local>` |
+| 提交作者 | `autofix-bot <autofix@autofix.local>` |
 | 审查 | 第 1 轮 `compile✓ diff-checklist✓ security-scan✓ unit-test✓` PASSED；置信度 high；行号已对上 |
 | 耗时 | 361.6 秒（含 LLM 诊断与 mvn 编译门） |
 
@@ -167,7 +167,7 @@ DELIVER 与流水线共用报告路径，`ReportWriter.write` 是覆盖写；而
 | 远端分支存在 | `fix/AF-20261109-335`(73610870)、`merge/AF-20261109-335`(30bf722) |
 | 双基准对齐 | `origin/b_merge`(6cbe015) **是** merge 分支的祖先 |
 | 实际改动 | `DoctorBizServiceImpl.java` 1 文件 +6/-1，与响应 `radius="1 文件, +6 行"` 一致 |
-| 提交作者 | `autofix-bot <autofix@xiaoluyy.local>`（产出归属清晰，非个人账号） |
+| 提交作者 | `autofix-bot <autofix@autofix.local>`（产出归属清晰，非个人账号） |
 
 **平台层**（Codeup OpenAPI 回查 change 310）：`status=TO_BE_MERGED`、
 `conflictCheckStatus=NO_CONFLICT`、`allRequirementsPass=true`、`ahead=1/behind=0`、
@@ -237,7 +237,7 @@ DELIVER 与流水线共用报告路径，`ReportWriter.write` 是覆盖写；而
 | 6 | `unit-test✓` 仍是空过 | 本次四 gate 里的 `unit-test✓` 依旧是「找不到对应测试类 → passWithNote → 渲染成 ✓」，`mvn test` 未被调用。见《【Bug修复】多模块仓库编译门失效与审查归因错位》遗留待办 5。**在 full 模式下这条的可信度问题被放大了**：它现在是 MR 审查证据链的一部分 |
 | 7 | 交付卡片未在真实钉钉上渲染过 | 见 7.4。卡片文本已逐字断言、`fit()` 长度已验，但**钉钉客户端的实际排版效果未确认**（钉钉 markdown 对 `>` 引用嵌套、代码块、加粗的支持与标准 markdown 有差异，而这类差异不报错、只是渲染错乱）。下一次真实交付时必须回看群里那张卡片；若渲染异常，参考 `DingMarkdown` 里已沉淀的约束 |
 | 8 | 交付卡片无频率上限 | 一次只推一张、且只在产生远端产物时推，正常情况下不会刷屏。但若将来把 `max-per-run` 调大且某轮集中产生多个 MR，会连着推多张。可考虑按轮聚合（与日报同机制），但**现阶段不值得做**：白名单内能过红线的样本本来就极少 |
-| 9 | ~~诊断上下文缺少同 logId 的请求参数~~ **已修（2026-11-16）** | 已实现并实测。`RequestContextFetcher` 按 logId 反查同请求的 `[begin]` 行，把 requestUri + requestParam + **执行时间线**一并喂给 LLM，并同步渲染进报告（人可审计）。实测效果（同工单、同模型、唯一变量是本特性）：根因从「patientAge 为 null」翻转为「入口未校验 orderId 为空串」、置信度 medium→high、修复位置从 `DoctorBizServiceImpl` 深处移到 `DoctorController` 入口层——**与人工排查后提交的 MR 311 同一层**。成本实测每条 166~420ms（相对 LLM 诊断的几十秒可忽）。反查写法有三个坑已写进代码注释（logId 要用完整裸串、必须 `oldest_first=true`、入参要从未截断原文提取）。详见《【需求】linglu MCP 接入与诊断请求上下文补查》 |
+| 9 | ~~诊断上下文缺少同 logId 的请求参数~~ **已修（2026-11-16）** | 已实现并实测。`RequestContextFetcher` 按 logId 反查同请求的 `[begin]` 行，把 requestUri + requestParam + **执行时间线**一并喂给 LLM，并同步渲染进报告（人可审计）。实测效果（同工单、同模型、唯一变量是本特性）：根因从「patientAge 为 null」翻转为「入口未校验 orderId 为空串」、置信度 medium→high、修复位置从 `DoctorBizServiceImpl` 深处移到 `DoctorController` 入口层——**与人工排查后提交的 MR 311 同一层**。成本实测每条 166~420ms（相对 LLM 诊断的几十秒可忽）。反查写法有三个坑已写进代码注释（logId 要用完整裸串、必须 `oldest_first=true`、入参要从未截断原文提取）。详见《【需求】MCP 工具服务 接入与诊断请求上下文补查》 |
 | 10 | 治理率的语义应改口径 | 八章证明：一条修在症状上的补丁也能走完全部闭环并被计入 `resolved`。在补上「诊断是否正确」这一层校验之前，`治理率` 只能读作「**闭环走通率**」，不能读作「问题解决率」。日报与对外汇报的用词需同步，否则会高估成效。**2026-11-16 进展**：待办 9 落地后诊断准确性有实质提升（上述对照实验），但本条**仍未结案**：系统依旧无法自动判定诊断是否正确，只是错误率降低了，口径不能改 |
 
 ## 七、交付可见性（2026-11-11 补）

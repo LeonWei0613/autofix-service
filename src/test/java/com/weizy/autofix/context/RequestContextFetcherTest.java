@@ -1,7 +1,7 @@
 package com.weizy.autofix.context;
 
 import com.weizy.autofix.config.AutoFixProperties;
-import com.weizy.autofix.mcp.LingluMcpClient;
+import com.weizy.autofix.mcp.McpToolClient;
 import com.weizy.autofix.signal.ErrorEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,16 +24,16 @@ import static org.mockito.Mockito.when;
 /**
  * RequestContextFetcher 的解析、裁剪与降级行为。
  *
- * 样本取自 2026-11-16 对 linglu sls_search 的**真实返回**(cloudonlineapi,
+ * 样本取自 2026-11-16 对 MCP sls_search 的**真实返回**(cloudonlineapi,
  * logId=00044-172.16.1.2_af07fd66-…, /doctor/printMedicalRecord), 逐字保留其格式:
- * 行首有 linglu 自己加的秒级 [yyyy-MM-dd HH:mm:ss] 前缀, 其后才是原始日志行。
+ * 行首有 MCP 服务自己加的秒级 [yyyy-MM-dd HH:mm:ss] 前缀, 其后才是原始日志行。
  * 用手搓的"理想格式"测解析器是常见陷阱——它会通过, 然后在线上遇到真实格式就崩。
  */
 class RequestContextFetcherTest {
 
     private static final String LOG_ID = "00044-172.16.1.2_af07fd66-4f11-4401-93a1-b465a571bcde";
 
-    /** 真实返回的样子: 首行是 linglu 的统计头, 之后每行前置它自己加的时间戳 */
+    /** 真实返回的样子: 首行是 MCP 的统计头, 之后每行前置它自己加的时间戳 */
     private static final String SAMPLE = """
             # prod-xiaolu-logback/cloudonlineapi 窗口 [2026-11-09 17:00:00 ~ 2026-11-09 17:20:00] query=%s 共 4 条
             [2026-11-09 17:10:01] 2026-11-09 17:10:01.208 [http-nio-8814-exec-5] INFO  c.x.c.common.filter.RequestFilter [RequestFilter.java : 41] - logId:%s,[begin]requestMethod:GET,requestUri:/doctor/printMedicalRecord,requestParam:{"orderId":["20261109122946786505"]}
@@ -42,13 +42,13 @@ class RequestContextFetcherTest {
             [2026-11-09 17:10:02] 2026-11-09 17:10:02.852 [http-nio-8814-exec-5] INFO  c.x.c.common.filter.RequestFilter [RequestFilter.java : 43] - logId:%s,[end]costTime:1644
             """.formatted(LOG_ID, LOG_ID, LOG_ID, LOG_ID, LOG_ID);
 
-    private LingluMcpClient mcp;
+    private McpToolClient mcp;
     private AutoFixProperties props;
     private RequestContextFetcher fetcher;
 
     @BeforeEach
     void setUp() {
-        mcp = mock(LingluMcpClient.class);
+        mcp = mock(McpToolClient.class);
         props = new AutoFixProperties();
         props.getMcp().setEnabled(true);
         props.getMcp().setToken("llmcp_test");
@@ -76,7 +76,7 @@ class RequestContextFetcherTest {
         assertEquals("GET", rc.getRequestMethod());
         assertEquals("/doctor/printMedicalRecord", rc.getRequestUri());
         assertEquals("{\"orderId\":[\"20261109122946786505\"]}", rc.getRequestParam());
-        assertEquals(4, rc.getTotalLines(), "总行数应取 linglu 统计头里的\"共 N 条\"");
+        assertEquals(4, rc.getTotalLines(), "总行数应取 MCP 统计头里的\"共 N 条\"");
         assertEquals(4, rc.getTimeline().size(), "统计头那一行不算日志行");
         assertFalse(rc.isTruncated(), "4 行未超默认上限 15, 不该标节选");
     }
@@ -142,9 +142,9 @@ class RequestContextFetcherTest {
         when(mcp.slsSearch(any())).thenReturn(Optional.of(SAMPLE));
         fetcher.fetch(event(LOG_ID));
 
-        var captor = org.mockito.ArgumentCaptor.forClass(LingluMcpClient.SlsQuery.class);
+        var captor = org.mockito.ArgumentCaptor.forClass(McpToolClient.SlsQuery.class);
         verify(mcp).slsSearch(captor.capture());
-        LingluMcpClient.SlsQuery q = captor.getValue();
+        McpToolClient.SlsQuery q = captor.getValue();
 
         assertEquals("cloudonlineapi", q.logstore());
         assertEquals(LOG_ID, q.query(), "query 必须是完整 logId 裸串: 只查 uuid 段 0 命中");

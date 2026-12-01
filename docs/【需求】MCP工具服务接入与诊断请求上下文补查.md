@@ -1,14 +1,14 @@
-# 【需求】linglu MCP 接入与诊断请求上下文补查
+# 【需求】MCP 工具服务 接入与诊断请求上下文补查
 
 ## 一、需求背景
 
 | 字段 | 值 |
 |------|------|
-| 需求来源 | 内部技术推进（2026-11-16 用户要求：autofix 要具备 MCP 调用能力，排查问题可依赖 linglu MCP） |
+| 需求来源 | 内部技术推进（2026-11-16 用户要求：autofix 要具备 MCP 调用能力，排查问题可依赖 MCP 工具服务） |
 | 需求背景 | autofix 只能用 `aliyun-log` SDK 拉 ERROR **那一行**，看不到触发它的入参，而根因常在入参里。AF-20261109-335 的真因是客户端传了 `orderId=""`，系统却只看到 `NumberFormatException`，把根因判成 `patientAge` 为 null、补丁修在深处，置信度 high、四 gate 全绿、MR 310 已上生产。闸门验的是「补丁是否符合诊断」，不是「诊断是否符合事实」 |
 | 涉及服务 | autofix-service（新增 `mcp` 包、诊断上下文增强、补丁格式重试）；被观测方 cloudonlineapi 等 7 个 logstore |
 | 涉及数据库表 | 无 DDL |
-| 外部依赖 | linglu MCP（`https://linglu.xiaoluyy.com/mcp`，Bearer 令牌，14 个工具）；阿里云 SLS（经 linglu，不再直连） |
+| 外部依赖 | MCP 工具服务（`https://linglu.xiaoluyy.com/mcp`，Bearer 令牌，14 个工具）；阿里云 SLS（经 linglu，不再直连） |
 | 业务模块 | AutoFix 自动化修复闭环 |
 | 负责人 | 魏中元 |
 | 开发时间 | 2026-11-16 |
@@ -31,7 +31,7 @@
 ```
 LingluMcpClient
   ├─ enabled() = mcp.enabled && token 非空 && !circuitOpen
-  ├─ 惰性建连: 首次调用才 initialize(启动不连网, linglu 不可达不阻塞启动)
+  ├─ 惰性建连: 首次调用才 initialize(启动不连网, MCP 服务不可达不阻塞启动)
   │    HttpClientStreamableHttpTransport.builder(baseUrl).endpoint(path)
   │      .customizeRequest(b -> b.header("Authorization", bearer(token)))
   │    McpClient.sync(t).requestTimeout(...).build().initialize()
@@ -214,7 +214,7 @@ Boot 默认监听所有网卡（`lsof` 实测 `TCP *:18090 LISTEN`），而 `/ad
 | ① 完整 logId 裸串 | 命中 3 条但**不含 `[begin]`** | `line=3` + 默认最新在前，`[begin]` 是最早的一条被窗口切掉 |
 | ② 完整 logId 加双引号 | 同 ① | 引号无差别 |
 | ③ 仅 uuid 段 | **0 条** | logId 整体是一个 token，`_` 不是分词符 |
-| ④ uuid 前 8 位 | 0 条 | 印证 linglu 工具描述里的「ID 前缀搜不到」 |
+| ④ uuid 前 8 位 | 0 条 | 印证 MCP 工具描述里的「ID 前缀搜不到」 |
 | ⑤ `logId:xxx` | **SLS 报错** `key (logId) is not config as key value config` | logId 不是索引字段，不能用 key:value 语法 |
 | ⑥ 对照：URI | 命中 1 条，**正是 `[begin]` 行** | 证明数据存在、查询通道正常 |
 
@@ -295,7 +295,7 @@ Boot 默认监听所有网卡（`lsof` 实测 `TCP *:18090 LISTEN`），而 `/ad
   任何 AI 对话」——按工程自己的口径，这些令牌现在应视为待轮换
 - 以后怎么避免：**改 gitignored 的密钥文件前，先用 grep/awk 只取键名与行号定位，
   不整文件 Read**；插入用不含密钥值的锚点行做 `original_text`。
-  本次 linglu 令牌反而处理对了（脚本本地搬运，只打印长度），说明我知道正确做法，
+  本次 MCP 令牌反而处理对了（脚本本地搬运，只打印长度），说明我知道正确做法，
   只是没把它推广到「读」这个动作上——**读也是泄露面**
 - **后续处置（2026-11-16 当日完成）**：用户已在 RAM 控制台轮换 SLS AK/SK。
   时间线：15:56 旧 AK 被禁用（`AccessKeyId is disable`）→ 16:26 被删除
@@ -374,7 +374,7 @@ Boot 默认监听所有网卡（`lsof` 实测 `TCP *:18090 LISTEN`），而 `/ad
 | 1 | **格式重试路径无端到端真实验证** | 4.4 那次回放补丁格式正常，重试分支没被走到。逻辑由 9 个单测覆盖，但真实效果（LLM 能否按 `FORMAT_FIX_SYSTEM_PROMPT` 只修格式不改语义）未知。下次真出现 corrupt patch 时，必须回看报告的「补丁格式修复」小节，并核对救回的补丁与原补丁**语义是否等价** |
 | 2 | **置信度需要客观封顶**（原待办 10，本次添了新证据） | 4.4 实测：同模型、同证据、同根因，confidence 从 high 翻到 medium，outcome 随之从「具备补丁资格」变成转人工。目前 `lineVerified` 是唯一的客观闸，confidence 仍是纯自评。可选方向：① 有请求上下文且入参非法时给 high 的**客观下限**；② 反过来对无上下文的诊断设 medium **上限**；③ 用「证据项计数」代替模型自评 |
 | 3 | `ReviewPipeline:153` 的修订补丁 apply 失败也应能重试格式 | 修订轮里 `applier.apply()` 失败直接 `REVIEW_FAILED`「修订补丁应用失败」，而那个失败同样可能是 corrupt patch。同一个洞在两处，本次只补了 `PatchFlow ②`（实测死在那里的那处）。修法：复用 `PatchFormatFixer`，但要注意修订轮已在循环里，嵌套重试需防轮数放大 |
-| 4 | **令牌轮换** | 问题 1 的后果：`application-local.yml` 里的 `mr.api-token`、`llm.api-key`、`sls` AK/SK、钉钉 secret 已进入对话上下文，按工程既有口径（`mr:` 段注释）应视为待轮换。linglu 令牌本身**未**进对话（脚本搬运，只打印长度） |
+| 4 | **令牌轮换** | 问题 1 的后果：`application-local.yml` 里的 `mr.api-token`、`llm.api-key`、`sls` AK/SK、钉钉 secret 已进入对话上下文，按工程既有口径（`mr:` 段注释）应视为待轮换。MCP 令牌本身**未**进对话（脚本搬运，只打印长度） |
 | 5 | `search_knowledge` / `search_code` / `read_source_file` 已放行但未接线 | 白名单里放了 5 个工具，实际只用了 `sls_search`。知识库能查「历史排查经验」与跨服务链路，理论上可作为 `PatternLibrary` 之外的第二个历史结论来源；但它**每日凌晨同步、当天新提交的代码查不到**，用于验证刚发布的修复会得出错误结论 |
 | 6 | `unit-test✓` 仍是空过 | 见《【Bug修复】多模块仓库编译门失效与审查归因错位》遗留待办 5。full 模式下它是 MR 审查证据链的一部分，可信度问题被放大 |
 | 7 | `mcp/probe` 会返回生产日志原文，而 `/admin/**` 无鉴权 | 已靠 `server.address: 127.0.0.1` 缓解（`642f43e`）。若将来要给团队远程访问，必须先加鉴权再解绑，不能只做其中一件 |

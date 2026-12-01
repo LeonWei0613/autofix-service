@@ -18,26 +18,26 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * linglu MCP 客户端(2026-11-16 接入)。
+ * MCP 工具服务客户端(2026-11-16 接入)。
  *
- * linglu 是公司用了很久的生产工单排查平台, 经 MCP 暴露 14 个工具。本工程要的不是
+ * MCP 工具服务暴露 14 个工具。本工程要的不是
  * "多一个日志源"(SLS 已用 aliyun-log SDK 直连), 而是能按 logId 反查**同一次请求的
  * 其它日志行**: ERROR 行本身往往不含入参, 而根因常在入参里。AF-20261109-335 就是
  * 把空 orderId 误判成 patientAge 缺失——决定性证据 RequestFilter:41 的 requestParam
  * 与 ERROR 同 logId 但不是同一行, 而 SlsErrorPuller 只取 ERROR 那一行。
  *
  * transport 选型(2026-11-16 实测, 见 application.yml 的 autofix.mcp 段注释):
- * linglu 的 /mcp 是 **streamable HTTP**, 不是老式 SSE——GET + Accept: text/event-stream
+ * MCP 服务的 /mcp 是 **streamable HTTP**, 不是老式 SSE——GET + Accept: text/event-stream
  * 会挂住不结束(25s 只收到 45 字节), 故必须用 HttpClientStreamableHttpTransport。
  * 服务端无状态(不下发 Mcp-Session-Id), 但仍按规范走 initialize 以拿到 protocolVersion。
  *
  * 失败策略与 DgateMetaClient 一致: **任何失败均优雅降级**(返回 empty, 不阻断诊断流程)。
- * 额外加了熔断: MCP 是诊断的增强信息源而非必需项, 若 linglu 不可达就让每条工单都白等
+ * 额外加了熔断: MCP 是诊断的增强信息源而非必需项, 若 MCP 服务不可达就让每条工单都白等
  * 一次 90s 超时, 代价远大于收益(本工程被"修订轮烧 1173s"咬过, 对链路延迟敏感)。
  */
 @Slf4j
 @Component
-public class LingluMcpClient {
+public class McpToolClient {
 
     /** 连续失败达到此数即本进程内停用; 重启服务可恢复 */
     static final int FAILURE_THRESHOLD = 3;
@@ -46,11 +46,11 @@ public class LingluMcpClient {
     private final Object initLock = new Object();
     private final AtomicInteger consecutiveFailures = new AtomicInteger();
 
-    /** 惰性初始化: 启动时不连, 免得 linglu 不可达拖慢/阻塞服务启动 */
+    /** 惰性初始化: 启动时不连, 免得 MCP 服务不可达拖慢/阻塞服务启动 */
     private volatile McpSyncClient client;
     private volatile boolean circuitOpen;
 
-    public LingluMcpClient(AutoFixProperties props) {
+    public McpToolClient(AutoFixProperties props) {
         this.props = props;
     }
 
@@ -109,7 +109,7 @@ public class LingluMcpClient {
     }
 
     /**
-     * 查生产日志(sls_search)。参数名与 linglu 的 schema 对齐, 调用方不必知道 MCP 细节。
+     * 查生产日志(sls_search)。参数名与 MCP 服务的 schema 对齐, 调用方不必知道 MCP 细节。
      *
      * 用 {@link SlsQuery} 而不是平铺参数: 完整形式有 7 个参数, 其中 oldestFirst 与 full
      * 是相邻的两个 boolean——平铺时传反不会报错, 只会得到一份默默错了的结果。
@@ -132,7 +132,7 @@ public class LingluMcpClient {
         if (q.line() > 0) {
             args.put("line", q.line());
         }
-        // 只在 true 时传: linglu 的默认就是 false, 传一堆 false 只会让请求体噪声变大
+        // 只在 true 时传: MCP 的默认就是 false, 传一堆 false 只会让请求体噪声变大
         if (q.oldestFirst()) {
             args.put("oldest_first", true);
         }
@@ -147,13 +147,13 @@ public class LingluMcpClient {
     }
 
     /**
-     * sls_search 参数。字段名对齐 linglu 的 schema。
+     * sls_search 参数。字段名对齐 MCP 服务的 schema。
      *
      * 实测结论(2026-11-16, 有已知答案的对照实验):
      * • logId 要用**完整裸串**查——它整体是一个 token, 只查 uuid 段 0 命中;
      *   写 logId:xxx 会被 SLS 拒(key (logId) is not config as key value config)
      * • 反查同请求上下文必须 oldestFirst=true: [begin] 行是整条请求**最早**的一条,
-     *   而 linglu 默认最新在前。最初用 line=3 只拿到 [end]/upload success 三行,
+     *   而 MCP 默认最新在前。最初用 line=3 只拿到 [end]/upload success 三行,
      *   差点误判成"按 logId 搜不到 [begin]"——实际是被返回窗口切掉了
      * • line 要够大(一次请求的日志行可达 20+), 否则拿不全时间线
      */

@@ -11,7 +11,7 @@ import com.weizy.autofix.ledger.FixRecordStore.PatchInfo;
 import com.weizy.autofix.ledger.PatternCaseStore;
 import com.weizy.autofix.ledger.ResolveStatus;
 import com.weizy.autofix.llm.LlmDiagnosis;
-import com.weizy.autofix.mcp.LingluMcpClient;
+import com.weizy.autofix.mcp.McpToolClient;
 import com.weizy.autofix.patch.WorktreeContext;
 import com.weizy.autofix.patch.WorktreeManager;
 import com.weizy.autofix.replay.PatchReplayService;
@@ -74,7 +74,7 @@ public class AdminController {
     private final ReportWriter reportWriter;
     private final PatchReplayService replayService;
     private final RecheckService recheckService;
-    private final LingluMcpClient mcp;
+    private final McpToolClient mcp;
 
     /**
      * 标记某个工单的解决状态。
@@ -261,9 +261,9 @@ public class AdminController {
     }
 
     /**
-     * linglu MCP 接入状态。
+     * MCP 工具服务接入状态。
      *
-     * 存在的理由: 令牌配错 / 白名单写错 / linglu 不可达这三种情况在诊断链路里都表现为
+     * 存在的理由: 令牌配错 / 白名单写错 / MCP 服务不可达这三种情况在诊断链路里都表现为
      * "静默降级"(那是刻意设计——MCP 不可用不该阻断诊断), 于是从外部完全看不出到底
      * 接没接上。这个端点是唯一的可观测入口。
      *
@@ -335,11 +335,11 @@ public class AdminController {
      * 真实调一次 sls_search, 验证"令牌有效"之外的另一半: SLS 数据权限。
      *
      * 为何有了 mcp/status 还需要它: status 的 live 探测走 tools/list, 只能证明令牌
-     * 过得了鉴权; 而 sls_search 还要过 linglu 侧的 SLS 权限与 logstore 范围。
+     * 过得了鉴权; 而 sls_search 还要过 MCP 服务侧的 SLS 权限与 logstore 范围。
      * "令牌有效但查不到日志"在诊断链路里同样表现为静默降级, 所以需要一个能当场
      * 区分两者的入口。
      *
-     * 返回体刻意带上原始文本(截断): 排查时要看到 linglu 到底回了什么,
+     * 返回体刻意带上原始文本(截断): 排查时要看到 MCP 到底回了什么,
      * 而不是只知道"成功/失败"。注意文本可能含生产业务数据(订单号等),
      * 本接口无鉴权、仅监听 localhost, 不要把它暴露到外网。
      */
@@ -357,7 +357,7 @@ public class AdminController {
                 ? props.getSls().getLogstores().split(",")[0].trim()
                 : logstore.trim();
         long t0 = System.currentTimeMillis();
-        Optional<String> r = mcp.slsSearch(new LingluMcpClient.SlsQuery(ls, query, from, to, line,
+        Optional<String> r = mcp.slsSearch(new McpToolClient.SlsQuery(ls, query, from, to, line,
                 oldestFirst, full));
         long cost = System.currentTimeMillis() - t0;
 
@@ -379,7 +379,7 @@ public class AdminController {
         out.put("text", text.length() > 3000 ? text.substring(0, 3000) + "…(已截断)" : text);
         if (!r.isPresent()) {
             out.put("hint", "降级为空。依次怀疑: 令牌过期/失效 → 时间窗未覆盖 → logstore 名写错"
-                    + "(linglu 写错时会返回完整列表) → query 语法。详见服务日志的 [mcp] 行");
+                    + "(MCP 服务写错时会返回完整列表) → query 语法。详见服务日志的 [mcp] 行");
         }
         return out;
     }

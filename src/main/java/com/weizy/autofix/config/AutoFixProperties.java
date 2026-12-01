@@ -283,8 +283,8 @@ public class AutoFixProperties {
     }
 
     /**
-     * linglu MCP 客户端(2026-11-16 接入)。
-     * linglu 是公司生产工单排查平台, 经 MCP 暴露 sls_search / search_knowledge 等 14 个工具。
+     * MCP 工具服务客户端(2026-11-16 接入)。
+     * MCP 工具服务暴露 sls_search / search_knowledge 等 14 个工具。
      * 对本工程的价值不是"多一个日志源"(SLS 已用 aliyun-log SDK 直连), 而是能按 logId
      * 或任意 query 反查**同一次请求的其它日志行**——ERROR 行本身往往不含入参,
      * 而根因常在入参里(AF-20261109-335 就是把空 orderId 误判成 patientAge 缺失)。
@@ -349,7 +349,7 @@ public class AutoFixProperties {
             private int windowAfterSeconds = 60;
             /**
              * 拉多少行。实测一次请求可达 20+ 行(含 OSS 上传等子步骤), 给到 40 留余量。
-             * 注意: linglu 返回的"共 N 条"是**实际返回条数**而不是总命中数,
+             * 注意: MCP 返回的"共 N 条"是**实际返回条数**而不是总命中数,
              * 这个值小了会静默丢掉 [begin] 行(它是最早的一条, 而默认最新在前)。
              */
             private int maxLines = 40;
@@ -447,7 +447,7 @@ public class AutoFixProperties {
         private String worktreeRoot = "";
         /** 补丁提交的 git author(独立于开发机全局配置, MR 里一眼能认出是系统产出) */
         private String gitAuthorName = "autofix-bot";
-        private String gitAuthorEmail = "autofix@xiaoluyy.local";
+        private String gitAuthorEmail = "autofix@autofix.local";
         /** 只对这些 logstore 工程启用补丁链路(干跑灰度用); 空=全部 */
         private List<String> includeServices = new ArrayList<>();
         /**

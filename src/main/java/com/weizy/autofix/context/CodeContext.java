@@ -37,7 +37,7 @@ public class CodeContext {
     @Builder.Default
     private List<TableMeta> tableMetas = new ArrayList<>();
     /**
-     * 同 logId 反查的请求上下文(linglu MCP 实查生产日志)。
+     * 同 logId 反查的请求上下文(MCP 实查生产日志)。
      * 无 logId(定时任务/MQ/线程池) 或查不到时为 null, prompt 里整块不出现,
      * 行为与接入前逐字一致。不加 @Builder.Default: 它的"没有"就是 null,
      * 给个空对象反而会让下游误以为查到了但内容为空。
@@ -70,7 +70,7 @@ public class CodeContext {
         /** 精简时间线: 每行 "HH:mm:ss.SSS 文件:行号 消息摘要" */
         @Builder.Default
         private List<String> timeline = new ArrayList<>();
-        /** 该 logId 在窗口内的日志总行数(linglu 返回的"共 N 条") */
+        /** 该 logId 在窗口内的日志总行数(MCP 返回的"共 N 条") */
         private int totalLines;
         /** 时间线是否因预算被裁剪(要在 prompt 里明说, 否则 LLM 会把不完整当成完整) */
         private boolean truncated;

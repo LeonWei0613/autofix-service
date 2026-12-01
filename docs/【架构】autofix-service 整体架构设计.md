@@ -28,7 +28,7 @@
 
 | 维度 | 实际能力 |
 |---|---|
-| 读 | SLS 生产日志、7 个被治理仓库的 git 对象、dgate 表元数据、linglu MCP |
+| 读 | SLS 生产日志、7 个被治理仓库的 git 对象、dgate 表元数据、MCP 工具服务 |
 | 写 | **会写**：隔离 worktree、`fix/AF-*` 与 `merge/AF-*` 分支、推送远端、创建 MR、钉钉卡片、本地 SQLite 台账 |
 | 不写 | 被治理仓库的**开发者工作副本**（全程只读，靠 worktree 物理隔离）、生产数据库、生产代码 |
 | 人工闸门 | MR 合并；`patch.mode=off/dry-run` 时连分支都不建 |
@@ -64,7 +64,7 @@ flowchart TD
 
     subgraph CTX["证据构建"]
         CCP["CodeContextProvider<br/>业务帧切片 + ERROR 记录点切片<br/>+ 版本择优 lineVerified"]
-        RCF["RequestContextFetcher<br/>linglu MCP 按 logId 反查<br/>实际入参 + 执行时间线"]
+        RCF["RequestContextFetcher<br/>MCP 工具服务 按 logId 反查<br/>实际入参 + 执行时间线"]
         DG["DgateMetaClient<br/>表元数据(索引/行数/体积)"]
         PL["PatternLibrary<br/>patterns/*.md 历史结论"]
     end
@@ -358,7 +358,7 @@ V2.2 阶段 `AUTO_CANDIDATE` 与 `SEMI` 走同一条流程（都人工合入）�
 
 ### 9.3 请求上下文反查（`d9bf369`）
 
-按 `logId` 通过 linglu MCP 的 `sls_search` 反查同一请求的全部日志，提取**实际入参**与执行时间线，作为独立证据块注入 prompt 与报告。无 logId（定时任务/MQ/线程池）时整块不出现，行为与接入前逐字一致（有回归单测钉住）。
+按 `logId` 通过 MCP 工具服务 的 `sls_search` 反查同一请求的全部日志，提取**实际入参**与执行时间线，作为独立证据块注入 prompt 与报告。无 logId（定时任务/MQ/线程池）时整块不出现，行为与接入前逐字一致（有回归单测钉住）。
 
 价值实证：AF-20261117-294 靠它拿到 `{"doctorId":[...]}`，才确定是「客户端漏传 patientId」而非服务端逻辑错。
 
@@ -519,7 +519,7 @@ V2.2 阶段 `AUTO_CANDIDATE` 与 `SEMI` 走同一条流程（都人工合入）�
 
 ## 十四、已知局限与遗留待办索引
 
-完整清单见 `docs/【需求】linglu MCP 接入与诊断请求上下文补查.md` 第六章、`docs/【优化】诊断预算闸门与信号源扩容.md` 第六章。此处只列影响架构判断的：
+完整清单见 `docs/【需求】MCP工具服务接入与诊断请求上下文补查.md` 第六章、`docs/【优化】诊断预算闸门与信号源扩容.md` 第六章。此处只列影响架构判断的：
 
 | 项 | 影响 | 状态 |
 |---|---|---|

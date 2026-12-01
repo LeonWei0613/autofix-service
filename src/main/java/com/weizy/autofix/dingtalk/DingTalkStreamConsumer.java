@@ -28,7 +28,7 @@ import java.util.concurrent.Executors;
 
 /**
  * 钉钉 Stream 入站通道: 官方 SDK 长连接收 @机器人 消息 → 意图解析 → 命令路由 → sessionWebhook 回复。
- * 参考 linglu-assistant DingTalkStreamChannel(已验证), 适配 autofix 的确定性命令模型。
+ * 参考 已验证的 Stream 实现, 适配 autofix 的确定性命令模型。
  *
  * 与现有 webhook 出站的关系: Stream 是入站补充(收消息), webhook 出站(推卡片)保留不变。
  * 回复走 sessionWebhook(事件级临时回调, 无需 access_token, 有有效期)。

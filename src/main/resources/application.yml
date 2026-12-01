@@ -57,8 +57,8 @@ autofix:
     query: "\" ERROR \""
     lookback-minutes: 480
 
-  # ============ linglu MCP 客户端(2026-11-16 接入) ============
-  # linglu 是公司用了很久的生产工单排查平台, 通过 MCP 暴露 14 个工具, 对本工程有用的是:
+  # ============ MCP 工具服务客户端(2026-11-16 接入) ============
+  # MCP 工具服务暴露 14 个工具, 对本工程有用的是:
   #   sls_search        查生产日志, 支持任意 query / 绝对时间窗 / logId
   #   search_knowledge  查代码知识库(100+ 仓), 含"历史排查经验"与 PRD
   #   search_code / read_source_file / read_code   查源码快照
@@ -173,7 +173,7 @@ autofix:
   llm:
     base-url: https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
     api-key: ${AUTOFIX_LLM_KEY:}
-    # token plan 只提供固定模型集合, 换模型必须落在集合内(参考 linglu-assistant 的 model-roles)
+    # token plan 只提供固定模型集合, 换模型必须落在集合内(参考已有项目的 model-roles)
     model: qwen3.8-max
     # 120 -> 300: patch 字段从"建议文本"改成 unified diff 后输出体量翻倍,
     # 实测 120s 会整条 request timed out(超时 = 诊断为空 = 补丁链路无从起跑, 比 ABORTED 更糟)
@@ -190,7 +190,7 @@ autofix:
     # 群机器人 webhook + 加签密钥(SEC开头), 建好后填到 application-local.yml
     webhook: ${AUTOFIX_DINGTALK_WEBHOOK:}
     secret: ${AUTOFIX_DINGTALK_SECRET:}
-    # Stream 入站(企业内部机器人, 参考 linglu-assistant 已验证模式):
+    # Stream 入站(企业内部机器人, 参考已验证的 Stream 模式):
     # app-key/app-secret 填 application-local.yml; stream-enabled=true 启用长连接收消息
     app-key: ${AUTOFIX_DINGTALK_APP_KEY:}
     app-secret: ${AUTOFIX_DINGTALK_APP_SECRET:}
@@ -381,7 +381,7 @@ autofix:
     worktree-root: ""
     # 补丁提交的 git author: MR 里一眼能认出是系统产出
     git-author-name: autofix-bot
-    git-author-email: autofix@xiaoluyy.local
+    git-author-email: autofix@autofix.local
     compile-timeout-seconds: 300
     test-timeout-seconds: 600
     git-timeout-seconds: 60
