@@ -11,7 +11,7 @@
         <relativePath/>
     </parent>
 
-    <groupId>com.weizy</groupId>
+    <groupId>com.autofix</groupId>
     <artifactId>autofix-service</artifactId>
     <version>0.1.0-SNAPSHOT</version>
     <name>autofix-service</name>

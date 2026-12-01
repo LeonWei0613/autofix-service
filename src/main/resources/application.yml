@@ -476,7 +476,7 @@ autofix:
 
 logging:
   level:
-    com.weizy.autofix: INFO
+    com.autofix: INFO
   # 文件日志必须开: IDEA 启动时日志只在 Console, 事后无法排查 failed/异常堆栈
   file:
     name: ${user.home}/.autofix/logs/autofix.log
