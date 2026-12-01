@@ -2,7 +2,10 @@
 
 > **文档性质**：系统架构基线。写于 2026-11-18，对应代码 `1190326`；2026-11-23 复盘修订
 > （数据流顺序对齐代码实测、配置段对账、补观察态存储形态/脱敏边界/试跑入口；
-> 修 N6/N8——autoResolve 排除观察行 + 补齐参数绑定，见 §5.3）。
+> 修 N6/N8——autoResolve 排除观察行 + 补齐参数绑定，见 §5.3）；
+> 2026-11-30 增补：三级分级判定(AutoFixTierClassifier)、复现先行门(ReproductionVerifier)、
+> 钉钉 Stream 入站通道(DingTalkStreamConsumer)、上线待发布清单(pending-release/deployed)、
+> 敏感底线收窄(只守支付/安全)、LLM 切换 token plan 网关、可插拔交互通道架构(§十三.9)。
 > 所有断言均对着源码核实并标注出处（类名/行号/commit）。代码演进后请同步本文——
 > 与代码不符的架构文档比没有文档更坏，它会把人引向错误的方向。
 >
@@ -87,6 +90,12 @@ flowchart TD
         MR["Codeup MR → b_merge"]
     end
 
+    subgraph INTERACT["可插拔交互通道"]
+        CH["通道适配层<br/>(DingTalkStreamConsumer / 可换飞书·企微·Webhook)"]
+        PARSER["ReplyIntentParser<br/>(通道无关·纯函数)"]
+        CMD["ReplyCommandService<br/>(通道无关·复用已有服务)"]
+    end
+
     SLS --> F --> EX --> TR --> DD --> BG --> CCP
     CCP --> DIAG
     RCF --> DIAG
@@ -98,6 +107,10 @@ flowchart TD
     DIAG --> G1 --> G2 --> G3 --> G4 --> G5 --> G6 --> MR
     G6 --> CARD
     G4 --> DB
+    CARD -.->|使用者 @机器人 对话| CH
+    CH --> PARSER --> CMD
+    CMD -->|豁免/已解决/直接修/已上线| DB
+    CMD -->|直接修| G1
 ```
 
 **分层原则**：降噪层全部在 LLM 之前。这是成本与信噪比的双重考量——四道门每拦下一条，就省一次「建上下文 + LLM 调用 + 卡片推送」。实测过连续 31 轮 100% 被豁免吃光，也因此催生了诊断预算闸门（见 §十三.6）。
@@ -118,13 +131,14 @@ flowchart TD
 | `meta` | 数据库元数据 | `DgateMetaClient`（`ProcessBuilder` 起 dgate CLI） |
 | `ledger` | 台账与知识 | `LedgerDb`（连接入口）、`FixRecordStore`（工单+状态机）、`ResolveStatus`、`PatternLibrary`（文件态模式库）、`PatternCaseStore`（模式成熟度）、`Pattern` |
 | `llm` | 模型交互 | `LlmClient`、`DiagnosisPromptBuilder`、`ReviewPromptBuilder`、`LlmDiagnosis`/`LlmReview`、`TokenMeter`（分阶段计量）、`LlmStage` |
-| `pipeline` | 主流程编排 | `AutoFixPipeline`（一轮的完整编排）、`GradingDecider`（分级）、`PatternMatcher`、`TriggerController`（`/health`、`/run/now`、探针） |
+| `pipeline` | 主流程编排 | `AutoFixPipeline`（一轮的完整编排）、`GradingDecider`（diff 级分级）、`AutoFixTierClassifier`（问题级三级判定 T1/T2/T3）、`PatternMatcher`、`TriggerController`（`/health`、`/run/now`、探针） |
 | `patch` | 补丁链路 | `PatchFlow`（①~⑥ 编排）、`PatchGenerator`（校验）、`PatchApplier`、`PatchFormatFixer`（corrupt 重试）、`WorktreeManager`、`WorktreeContext` |
-| `review` | 审查门 | `ReviewPipeline`（多轮状态机）、`Gate`、`GateResult`（四态）、`CompileGate`/`UnitTestGate`/`SecurityScanGate`/`DiffChecklistGate` |
+| `review` | 审查门 | `ReviewPipeline`（多轮状态机）、`Gate`、`GateResult`（四态）、`CompileGate`/`UnitTestGate`/`SecurityScanGate`/`DiffChecklistGate`、`ReproductionVerifier`（复现先行门：红→绿客观证据） |
 | `gitops` | git 与 MR | `GitBranchOperator`（双基准分支）、`MrPublisher`（Codeup oapi v1）、`GitCommand` |
-| `replay` | 人工触发通道 | `PatchReplayService`（REPLAY / DELIVER 两通道） |
+| `replay` | 人工触发与复查 | `PatchReplayService`（REPLAY / DELIVER 两通道）、`RecheckService`（豁免工单定向复查） |
+| `dingtalk` | **可插拔交互通道**（通道相关层） | `DingTalkStreamConsumer`（Stream 长连接收消息）、`ReplyIntentParser`（**通道无关**：意图解析纯函数）、`ReplyCommandService`（**通道无关**：命令路由到已有服务） |
 | `report` | 报告落盘 | `ReportWriter`（双写：`~/.autofix/reports/` + 被治理工程 `.autofix/`） |
-| `card` | 钉钉投递 | `CardBuilder`（诊断卡）、`DeliveryNotifier`（交付卡）、`DingTalkCardSender`、`DingMarkdown`（转义+超长截断） |
+| `card` | 钉钉出站推送 | `CardBuilder`（诊断卡）、`DeliveryNotifier`（交付卡）、`DingTalkCardSender`、`DingMarkdown`（转义+超长截断） |
 | `digest` | 日报 | `DigestService`（cron 9:00，全局快照 + 降噪机制可见性） |
 | `admin` | 管理接口 | `AdminController`（20+ 端点，**无鉴权**，靠 `127.0.0.1` 兜） |
 | `config` | 配置模型 | `AutoFixProperties`（21 个配置段 + `workdir` 标量，见 §十一） |
@@ -470,6 +484,36 @@ V2.2 阶段 `AUTO_CANDIDATE` 与 `SEMI` 走同一条流程（都人工合入）�
 
 **11. 为什么 `DingMarkdown.escape` 要把 `*` 换成全角 `＊`**
 防止钉钉把它当 markdown 强调符号吃掉。副作用：断言里不能拿 `com.x.Pay#*` 去匹配卡片文本（实际是 `com.x.Pay#＊`），写测试时踩过。
+
+**12. 为什么交互通道设计为可插拔而非钉钉专用**
+接入钉钉 Stream 的核心目的是让使用者能**通过对话方式对问题卡片进行快速处置**（豁免、直接修、复查、标记已上线），而非仅靠后台 API 或定时任务被动等待结果。但钉钉只是第一个落地通道，不是绑定依赖。
+
+交互层刻意拆为三层，只有最外层是通道相关的：
+
+```text
+┌──────────────────────────────────────────────────┐
+│ 通道适配层（可替换）                                │
+│  DingTalkStreamConsumer / 未来: 飞书 / 企微 / Webhook │
+└──────────────────────────────────────────────────┘
+                    ↓ 传入原始文本
+┌──────────────────────────────────────────────────┐
+│ 意图解析层（通道无关，纯函数）                        │
+│  ReplyIntentParser: AF号 + 动作 + 备注 + 时间窗      │
+└──────────────────────────────────────────────────┘
+                    ↓ 传入结构化 Intent
+┌──────────────────────────────────────────────────┐
+│ 命令路由层（通道无关，复用已有服务）                    │
+│  ReplyCommandService → Ledger/Exemption/Patch      │
+└──────────────────────────────────────────────────┘
+```
+
+- **通道适配层**（`DingTalkStreamConsumer`）：负责长连接/消息接收/会话白名单/去重/回复推送。替换通道时只改这一层。
+- **意图解析层**（`ReplyIntentParser`）：纯函数，输入文本输出 `Intent(action, afNo, note, window)`，与钉钉/飞书/企微的协议完全无关。新通道直接复用。
+- **命令路由层**（`ReplyCommandService`）：把 Intent 映射到已有的确定性服务方法（`markStatus`/`exempt`/`patch-deliver`/`recheck`/`markDeployed`），不造新逻辑。新通道直接复用。
+
+**要接新通道（如飞书机器人），只需实现一个适配器**：收消息 → 剥掉 @前缀 → 调 `ReplyIntentParser.parse(text)` → 调 `ReplyCommandService.execute(intent)` → 把结果文本推回去。Parser 和 CommandService 零改动。
+
+这个设计的出发点是：**“对话式问题处置”是能力，不是钉钉的功能**。无论用哪个 IM，使用者都应该能在聊天窗口对着卡片说“豁免”、“直接修”、“已上线”——通道只是管道，管道可以换。
 
 ---
 

@@ -25,6 +25,12 @@
 
 试点范围：`patch.include-services` 限定 cloudonlineapi / cloudmanageapi / cloudframeworkapi / cloudreportapi 四个云系服务；`sls.logstores` 接了 7 个（另含 order-service / passport-service / data-service）。
 
+### 交互方式
+
+当前以钉钉 Stream 为第一个通道实现，支持在群里 @机器人 对问题卡片进行对话式处置（豁免、直接修、复查、已上线、待上线等）。
+
+命令处理层与通道解耦——`ReplyIntentParser`（意图解析）和 `ReplyCommandService`（命令路由）是通道无关的，新通道只需实现一个消息接收适配器即可复用全部命令逻辑。后续可按需接入飞书、企业微信或自定义协议通道。
+
 ---
 
 ## 启动
